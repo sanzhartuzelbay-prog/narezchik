@@ -12,7 +12,7 @@ import time
 import traceback
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QSettings, Qt, QThread, Signal
+from PySide6.QtCore import QObject, QSettings, Qt, QThread, QTimer, Signal
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QComboBox, QFileDialog, QInputDialog,
                                QFrame, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
                                QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
@@ -158,8 +158,17 @@ class MainWindow(QMainWindow):
         self.video.setFocus()
 
         updater.cleanup_old()        # хвосты прошлого обновления
+        last_ver = self.settings.value("last_version", "") or ""
+        if last_ver and last_ver != self.version and updater.is_newer(self.version, last_ver):
+            self.status.setText(f"✅ Нарезчик обновлён до версии {self.version}.")
+        self.settings.setValue("last_version", self.version)
         if config.UPDATE_REPO and config.CHECK_UPDATES_ON_START:
             self.check_updates(silent=True)
+            # если программу не закрывают днями — проверять и дальше
+            self._upd_timer = QTimer(self)
+            self._upd_timer.setInterval(6 * 3600 * 1000)
+            self._upd_timer.timeout.connect(self._periodic_update_check)
+            self._upd_timer.start()
 
     # ==================================================================
     #  Интерфейс
@@ -478,6 +487,13 @@ class MainWindow(QMainWindow):
         h = self.menuBar().addMenu("Справка")
         h.addAction("Горячие клавиши", self._show_hotkeys)
         h.addAction("Проверить обновления", lambda: self.check_updates(silent=False))
+        self.auto_upd_action = h.addAction("Обновлять автоматически")
+        self.auto_upd_action.setCheckable(True)
+        self.auto_upd_action.setChecked(self.auto_update())
+        self.auto_upd_action.setToolTip("Обновление скачивается в фоне и ставится при закрытии "
+                                        "программы — без вопросов")
+        self.auto_upd_action.toggled.connect(
+            lambda on: self.settings.setValue("auto_update", bool(on)))
         h.addAction("О программе", lambda: QMessageBox.information(
             self, "О программе",
             f"Нарезчик {self.version}\n\nНарезка видео без потери качества.\n"
@@ -1539,7 +1555,22 @@ class MainWindow(QMainWindow):
         if self.upd_banner.isVisible() and self._upd_installing:
             self.upd_label.setText(f"{self._upd_text}… {int(p * 100)}%")
 
+    def auto_update(self) -> bool:
+        """Ставить обновления сами, без вопросов (по умолчанию — да)."""
+        v = self.settings.value("auto_update", True)
+        return v in (True, "true", "1", 1)
+
+    def _periodic_update_check(self):
+        if self.upd_thread is None and not updater.pending():
+            self.check_updates(silent=True)
+
     def _upd_ready(self):
+        if self.auto_update() and self._upd_silent:
+            # без кнопок: поставится само при закрытии программы
+            self.upd_banner.hide()
+            self.status.setText(f"Обновление {self._upd_release.version} скачано — установится "
+                                f"само, когда закроете программу.")
+            return
         rel = self._upd_release
         notes = rel.notes.replace("\n", " ").strip()
         if len(notes) > 160:
