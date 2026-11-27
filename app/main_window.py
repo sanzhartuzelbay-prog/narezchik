@@ -5,6 +5,7 @@
   «Сценпак и экспорт» — собранные планы, просмотр, экспорт файлами «Имя 1, Имя 2…»
 """
 import os
+import re
 import subprocess
 import sys
 import time
@@ -12,7 +13,7 @@ import traceback
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QSettings, Qt, QThread, Signal
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QComboBox, QFileDialog,
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QComboBox, QFileDialog, QInputDialog,
                                QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
                                QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
                                QProgressBar, QPushButton, QRadioButton, QSlider, QSpinBox,
@@ -223,7 +224,25 @@ class MainWindow(QMainWindow):
         bottom = QWidget()
         bl = QHBoxLayout(bottom)
         bl.setContentsMargins(0, 0, 0, 0)
-        bl.addWidget(self.tabs, 5)
+        # выбор сценпака (персонажа) — у каждого свои отметки, планы и имя файлов
+        packs_row = QHBoxLayout()
+        packs_row.addWidget(QLabel("Сценпак:"))
+        self.pack_box = QComboBox()
+        self.pack_box.setFocusPolicy(Qt.NoFocus)
+        self.pack_box.setMinimumWidth(160)
+        self.pack_box.setToolTip("Например, по персонажам: у каждого сценпака свои отметки, "
+                                 "планы и имя файлов")
+        self.pack_box.currentIndexChanged.connect(self._pack_switch)
+        packs_row.addWidget(self.pack_box, 1)
+        packs_row.addWidget(_btn("+ Новый", self.new_pack,
+                                 "Новый пустой сценпак — например, для другого персонажа"))
+        packs_row.addWidget(_btn("✎", self.rename_pack, "Переименовать сценпак"))
+        packs_row.addWidget(_btn("🗑", self.delete_pack, "Удалить сценпак"))
+        left = QVBoxLayout()
+        left.setContentsMargins(0, 0, 0, 0)
+        left.addLayout(packs_row)
+        left.addWidget(self.tabs, 1)
+        bl.addLayout(left, 5)
         bl.addWidget(self._build_tracks_box(), 3)
         bl.addWidget(self._build_save_box(), 3)
         bottom.setMaximumHeight(340)
@@ -607,19 +626,15 @@ class MainWindow(QMainWindow):
 
         # отметки и сценпак этого фильма (если с ним уже работали)
         self.project = Project.load(path)
-        self.undo_stack.clear()     # история — своя для каждого фильма
-        self.redo_stack.clear()
-        self.export_name.setText(self.project.export_name or path.stem)
-        self.export_dir.setText(self.project.export_dir)
-        self._refresh_marks()
-        self._refresh_pack()
+        self._load_pack_ui()
 
         self.preview_track.clear()
         self.video.load(path)
         self.video.setFocus()     # клавиши — плееру, а не полю «Начало»
         if self.project.marks or self.project.shots:
-            self.status.setText(f"Сценпак готов к продолжению: отметок "
-                                f"{len(self.project.marks)}, планов {len(self.project.shots)}.")
+            self.status.setText(f"Сценпак «{self.project.pack.name}» готов к продолжению: "
+                                f"отметок {len(self.project.marks)}, "
+                                f"планов {len(self.project.shots)}.")
         else:
             self.status.setText("")
         self.progress.setValue(0)
@@ -976,7 +991,7 @@ class MainWindow(QMainWindow):
             if added:
                 self.tabs.setCurrentIndex(2)
 
-        self._run_task(job, done, buttons=[self.build_btn])
+        self._run_task(job, done, buttons=[self.build_btn, self.pack_box])
 
     # ==================================================================
     #  Сценпак
@@ -995,6 +1010,9 @@ class MainWindow(QMainWindow):
         self.timeline.set_shots([(s.start, s.end, s.name) for s in self.project.shots], select)
         total = sum(s.length for s in self.project.shots)
         self.tabs.setTabText(2, f"Сценпак ({len(self.project.shots)}) и экспорт")
+        if hasattr(self, "pack_box") and 0 <= self.project.current < self.pack_box.count():
+            self.pack_box.setItemText(self.project.current,
+                                      f"{self.project.pack.name}  ({len(self.project.shots)} пл.)")
         self.export_btn.setText(f"💾  Экспортировать все планы ({len(self.project.shots)}, "
                                 f"{format_time(total)[:8]})")
 
@@ -1056,6 +1074,105 @@ class MainWindow(QMainWindow):
         if d:
             self.export_dir.setText(d)
             self._save_export_settings()
+
+    # ---------- несколько сценпаков (персонажей) ----------
+    def _default_export_name(self):
+        pack = self.project.pack
+        if pack.export_name:
+            return pack.export_name
+        if re.fullmatch(r"Сценпак \d+", pack.name) and self.info:
+            return self.info.path.stem      # имя не задано — как раньше, по фильму
+        return pack.name
+
+    def _load_pack_ui(self):
+        """Показать текущий сценпак: список, отметки, планы, имя и папку экспорта."""
+        self.pack_box.blockSignals(True)
+        self.pack_box.clear()
+        for p in self.project.packs:
+            self.pack_box.addItem(f"{p.name}  ({len(p.shots)} пл.)")
+        self.pack_box.setCurrentIndex(self.project.current)
+        self.pack_box.blockSignals(False)
+        self.export_name.setText(self._default_export_name())
+        self.export_dir.setText(self.project.export_dir)
+        self.undo_stack.clear()     # история — своя для каждого сценпака
+        self.redo_stack.clear()
+        self._refresh_marks()
+        self._refresh_pack()
+
+    def _pack_busy(self):
+        if self.task_thread is not None:
+            QMessageBox.information(self, "Сценпак", "Дождитесь окончания задачи.")
+            return True
+        return not self.info
+
+    def _pack_switch(self, i):
+        if i < 0 or i == self.project.current:
+            return
+        if self._pack_busy():
+            self.pack_box.blockSignals(True)
+            self.pack_box.setCurrentIndex(self.project.current)
+            self.pack_box.blockSignals(False)
+            return
+        self._save_export_settings()
+        self.project.current = i
+        self.project.save()
+        self._load_pack_ui()
+        self.status.setText(f"Сценпак «{self.project.pack.name}»: отметок "
+                            f"{len(self.project.marks)}, планов {len(self.project.shots)}.")
+
+    def _ask_pack_name(self, title, text):
+        name, ok = QInputDialog.getText(self, title, "Название (например, имя персонажа):",
+                                        text=text)
+        name = name.strip()
+        if not ok or not name:
+            return None
+        if INVALID_NAME.search(name):
+            QMessageBox.warning(self, "Сценпак", "В названии есть символы, запрещённые в "
+                                                 "именах файлов Windows.")
+            return None
+        return name
+
+    def new_pack(self):
+        if self._pack_busy():
+            return
+        name = self._ask_pack_name("Новый сценпак", self.project.free_name())
+        if not name:
+            return
+        self._save_export_settings()
+        self.project.add_pack(name)
+        self.project.save()
+        self._load_pack_ui()
+        self.tabs.setCurrentIndex(1)
+        self.status.setText(f"Новый сценпак «{name}». Отмечайте кадры клавишей W — старые "
+                            f"планы остались в своём сценпаке.")
+        self.video.setFocus()
+
+    def rename_pack(self):
+        if self._pack_busy():
+            return
+        pack = self.project.pack
+        name = self._ask_pack_name("Переименовать сценпак", pack.name)
+        if not name or name == pack.name:
+            return
+        self._save_export_settings()
+        if not pack.export_name or pack.export_name == pack.name:
+            pack.export_name = name           # имя файлов идёт за названием
+        pack.name = name
+        self.project.save()
+        self._load_pack_ui()
+        self.video.setFocus()
+
+    def delete_pack(self):
+        if self._pack_busy():
+            return
+        pack = self.project.pack
+        what = (f"Удалить сценпак «{pack.name}» ({len(pack.marks)} отметок, "
+                f"{len(pack.shots)} планов)?\nУже экспортированные файлы останутся.")
+        if QMessageBox.question(self, "Сценпак", what) != QMessageBox.Yes:
+            return
+        self.project.delete_pack(self.project.current)
+        self.project.save()
+        self._load_pack_ui()
 
     def _save_export_settings(self):
         if self.project.film:
@@ -1129,9 +1246,11 @@ class MainWindow(QMainWindow):
                     f"<a href='folder'>Открыть папку</a>")
             for n in notes:
                 text += f"<br>ℹ️ {n}"
+            text += "<br>Для другого персонажа нажмите «+ Новый» рядом со сценпаком."
             self.status.setText(text)
 
-        self._run_task(job, done, buttons=[self.export_btn, self.save_btn, self.build_btn])
+        self._run_task(job, done, buttons=[self.export_btn, self.save_btn, self.build_btn,
+                                           self.pack_box])
 
     # ==================================================================
     #  Сохранение отрезка

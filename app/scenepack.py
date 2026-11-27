@@ -2,7 +2,8 @@
 СЦЕНПАК — перенос логики скрипта ScenePack для After Effects:
   отметки кадров → поиск склеек вокруг них → список планов → экспорт файлами «Имя N».
 
-Отметки и планы каждого фильма сохраняются в отдельный файл проекта,
+У одного фильма может быть несколько сценпаков (например, по персонажам): у каждого
+свои отметки, планы и имя файлов. Всё сохраняется в файл проекта фильма,
 поэтому работу можно продолжить после перезапуска программы.
 """
 import hashlib
@@ -29,12 +30,66 @@ class Shot:
 
 
 @dataclass
-class Project:
-    film: str = ""
+class Pack:
+    """Один сценпак: например, все планы одного персонажа."""
+    name: str = "Сценпак 1"
     marks: list = field(default_factory=list)    # времена отметок
     shots: list = field(default_factory=list)    # [Shot]
-    export_name: str = ""
+    export_name: str = ""                        # имя файлов: «Имя 1.mp4, Имя 2.mp4…»
     export_dir: str = ""
+
+    @staticmethod
+    def from_dict(d: dict) -> "Pack":
+        return Pack(name=str(d.get("name") or "Сценпак 1"),
+                    marks=[float(t) for t in d.get("marks", [])],
+                    shots=[Shot(**s) for s in d.get("shots", [])],
+                    export_name=d.get("export_name", ""), export_dir=d.get("export_dir", ""))
+
+
+class Project:
+    """
+    Работа с одним фильмом: несколько сценпаков (персонажей), один из них — текущий.
+    marks / shots / export_name / export_dir — это поля ТЕКУЩЕГО сценпака.
+    """
+
+    def __init__(self, film: str = "", packs=None, current: int = 0):
+        self.film = film
+        self.packs = packs or [Pack()]
+        self.current = max(0, min(current, len(self.packs) - 1))
+
+    @property
+    def pack(self) -> Pack:
+        return self.packs[self.current]
+
+    marks = property(lambda self: self.pack.marks,
+                     lambda self, v: setattr(self.pack, "marks", v))
+    shots = property(lambda self: self.pack.shots,
+                     lambda self, v: setattr(self.pack, "shots", v))
+    export_name = property(lambda self: self.pack.export_name,
+                           lambda self, v: setattr(self.pack, "export_name", v))
+    export_dir = property(lambda self: self.pack.export_dir,
+                          lambda self, v: setattr(self.pack, "export_dir", v))
+
+    # ---------- сценпаки ----------
+    def free_name(self, base="Сценпак") -> str:
+        names = {p.name for p in self.packs}
+        n = len(self.packs) + 1
+        while f"{base} {n}" in names:
+            n += 1
+        return f"{base} {n}"
+
+    def add_pack(self, name: str) -> Pack:
+        """Новый пустой сценпак; папка экспорта — как у текущего."""
+        pack = Pack(name=name, export_dir=self.pack.export_dir)
+        self.packs.append(pack)
+        self.current = len(self.packs) - 1
+        return pack
+
+    def delete_pack(self, i: int):
+        del self.packs[i]
+        if not self.packs:
+            self.packs = [Pack()]
+        self.current = max(0, min(self.current, len(self.packs) - 1))
 
     # ---------- хранение ----------
     @staticmethod
@@ -61,17 +116,21 @@ class Project:
         path = cls._file_for(film)
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-            return cls(film=str(film), marks=[float(t) for t in data.get("marks", [])],
-                       shots=[Shot(**s) for s in data.get("shots", [])],
-                       export_name=data.get("export_name", ""),
-                       export_dir=data.get("export_dir", ""))
-        except (OSError, ValueError, TypeError):
+            if data.get("packs"):
+                packs = [Pack.from_dict(p) for p in data["packs"]]
+            else:   # проект старой версии — один сценпак
+                packs = [Pack.from_dict(data)]
+            return cls(film=str(film), packs=packs, current=int(data.get("current", 0)))
+        except (OSError, ValueError, TypeError, KeyError):
             return cls(film=str(film))
 
     def save(self):
         if not self.film:
             return
-        data = asdict(self)
+        data = {"film": self.film, "current": self.current,
+                "packs": [asdict(p) for p in self.packs],
+                # для старых версий программы — поля текущего сценпака
+                **{k: v for k, v in asdict(self.pack).items() if k != "name"}}
         try:
             self._file_for(Path(self.film)).write_text(
                 json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
