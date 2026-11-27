@@ -186,6 +186,8 @@ class MainWindow(QMainWindow):
         self.timeline.shotClicked.connect(self._select_shot)
         self.timeline.shotDoubleClicked.connect(self.preview_shot)
         self.timeline.shotDeleteRequested.connect(self.delete_shot)
+        self.timeline.shotTrimStarted.connect(self._shot_trim_started)
+        self.timeline.shotTrimmed.connect(self._shot_trimmed)
 
         # ---------- кнопки под видео ----------
         self.play_btn = _btn("▶", self.toggle_play, "Пробел")
@@ -1157,6 +1159,25 @@ class MainWindow(QMainWindow):
         self._stop_preview()
         self.preview_queue = pieces[1:]
         self._play_piece(*pieces[0])
+
+    def _shot_trim_started(self, i):
+        self._stop_preview()
+        self.video.pause()
+        self._trim_before = self._snapshot()
+
+    def _shot_trimmed(self, i, start, end):
+        """Край плана перетащили на дорожке сценпака — план стал длиннее/короче."""
+        if not (0 <= i < len(self.project.shots)) or self.task_thread is not None:
+            self._refresh_pack(select=i)
+            return
+        shot = self.project.shots[i]
+        shot.start, shot.end = start, end
+        self.project.save()
+        self._refresh_pack(select=i)
+        self._commit("изменение плана", getattr(self, "_trim_before", None))
+        self.status.setText(f"{shot.name}: {timecode(start, self.info.fps)} → "
+                            f"{timecode(end, self.info.fps)} ({end - start:.2f} с). "
+                            f"Ctrl+Z — вернуть.")
 
     def delete_shot(self, i):
         if 0 <= i < len(self.project.shots):

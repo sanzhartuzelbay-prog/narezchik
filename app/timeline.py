@@ -14,7 +14,7 @@
 import math
 import time
 
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import QMenu, QToolTip, QWidget
 
@@ -41,6 +41,8 @@ class AETimeline(QWidget):
     shotClicked = Signal(int)
     shotDoubleClicked = Signal(int)
     shotDeleteRequested = Signal(int)
+    shotTrimStarted = Signal(int)             # начали тянуть край плана
+    shotTrimmed = Signal(int, float, float)   # план, начало, конец — после отпускания мыши
 
     # --- размеры ---
     HEADER_W = 150
@@ -427,6 +429,53 @@ class AETimeline(QWidget):
                 best, best_d = i, d
         return best
 
+    def _shot_edge_hit(self, pos):
+        """(номер плана, "start"|"end"), если курсор на краю плана на дорожке сценпака."""
+        _, _, _, _, pack = self._rows()
+        if not pack.contains(pos):
+            return None
+        best, best_d = None, 7.0
+        for i, (a, b, _) in enumerate(self.shots):
+            for edge, t in (("start", a), ("end", b)):
+                d = abs(self._x(t) - pos.x())
+                # если план совсем узкий — край, ближе к которому курсор
+                if d < best_d or (d == best_d and best and best[0] == i):
+                    best, best_d = (i, edge), d
+        return best
+
+    def _trim_limits(self, i):
+        """Куда можно тянуть края плана i: не залезая на соседние планы."""
+        a, b, _ = self.shots[i]
+        lo, hi = 0.0, self.duration
+        for j, (s2, e2, _) in enumerate(self.shots):
+            if j == i:
+                continue
+            if e2 <= a + 1e-6:
+                lo = max(lo, e2)
+            if s2 >= b - 1e-6:
+                hi = min(hi, s2)
+        return lo, hi
+
+    def _drag_trim(self, t):
+        i, edge = self._trim
+        fd = 1.0 / self.fps
+        t = self._snap(t)
+        a, b, name = self.shots[i]
+        lo, hi = self._trim_lim
+        if edge == "start":
+            a = max(lo, min(t, b - fd))          # минимум 1 кадр
+            show = a
+        else:
+            b = min(hi, max(t, a + fd))
+            show = b - fd                         # последний кадр плана
+        self.shots[i] = (a, b, name)
+        self.position = show
+        self.update()
+        self.seekRequested.emit(show, False)
+        gp = self.mapToGlobal(QPoint(int(self._x(show)), int(self._rows()[4].bottom())))
+        QToolTip.showText(gp, f"{name}: {timecode(a, self.fps)} → {timecode(b, self.fps)} "
+                              f"({b - a:.2f} с)", self)
+
     def _shot_at(self, pos):
         _, _, _, _, pack = self._rows()
         if not pack.contains(pos):
@@ -467,6 +516,16 @@ class AETimeline(QWidget):
         if pos.y() < self.NAV_H:
             self._drag = "nav"
             self._nav_to(pos.x())
+            return
+        edge = self._shot_edge_hit(pos)
+        if edge:
+            self._drag = "trim"
+            self._trim = edge
+            self._trim_lim = self._trim_limits(edge[0])
+            self._trim_orig = self.shots[edge[0]]
+            self.selected_shot = edge[0]
+            self.shotTrimStarted.emit(edge[0])
+            self.update()
             return
         hit = self._bracket_hit(pos) or self._work_hit(pos)
         if hit:
@@ -509,15 +568,23 @@ class AETimeline(QWidget):
             self._scrub_to(pos.x(), final=False)
         elif self._drag in ("in", "out", "work"):
             self._drag_work(t)
+        elif self._drag == "trim":
+            self._drag_trim(t)
         elif pos.x() >= self._cx0():
             # подсказки и курсор
             bracket = self._bracket_hit(pos)
-            hit = bracket or self._work_hit(pos)
+            edge = self._shot_edge_hit(pos)
+            hit = bracket or self._work_hit(pos) or ("in" if edge else None)
             self.setCursor(Qt.SizeHorCursor if hit in ("in", "out") else
                            Qt.OpenHandCursor if hit == "work" else Qt.ArrowCursor)
             m = self._mark_at(pos)
             s = self._shot_at(pos)
-            if bracket:
+            if edge and not bracket:
+                a, b, name = self.shots[edge[0]]
+                tip = (f"{name}: {'начало' if edge[1] == 'start' else 'конец'} · "
+                       f"{timecode(a if edge[1] == 'start' else b, self.fps)}\n"
+                       f"Тяните, чтобы сделать план длиннее или короче")
+            elif bracket:
                 t_b = self.in_t if bracket == "in" else self.out_t
                 tip = (f"{'Начало [' if bracket == 'in' else 'Конец ]'} · "
                        f"{timecode(t_b, self.fps)}\nТяните, чтобы сдвинуть")
@@ -526,7 +593,8 @@ class AETimeline(QWidget):
             elif s >= 0:
                 a, b, name = self.shots[s]
                 tip = (f"{name}: {timecode(a, self.fps)} → {timecode(b, self.fps)} "
-                       f"({b - a:.2f} с)\nДвойной щелчок — просмотр, ПКМ — меню")
+                       f"({b - a:.2f} с)\nКрая можно тянуть · двойной щелчок — просмотр, "
+                       f"ПКМ — меню")
             else:
                 tip = timecode(t, self.fps)
             QToolTip.showText(e.globalPosition().toPoint(), tip, self)
@@ -535,6 +603,17 @@ class AETimeline(QWidget):
         drag, self._drag = self._drag, None
         if drag == "scrub":
             self._scrub_to(e.position().x(), final=True)
+        elif drag == "trim":
+            i = self._trim[0]
+            a, b, _ = self.shots[i]
+            show = self.position
+            self._hold_t = show
+            self._hold_until = time.monotonic() + 1.5
+            self.seekRequested.emit(show, True)
+            QToolTip.hideText()
+            self.update()
+            if (a, b) != self._trim_orig[:2]:
+                self.shotTrimmed.emit(i, a, b)
         elif drag in ("in", "out", "work"):
             if drag in ("in", "out"):
                 self._show_edge(drag, final=True)
