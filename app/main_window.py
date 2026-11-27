@@ -314,14 +314,25 @@ class MainWindow(QMainWindow):
         row.addWidget(_btn("▷ Просмотр (P)", self.preview_range, "Проиграть отрезок"))
         row.addWidget(_btn("Сбросить", self.clear_range, "Убрать начало и конец"))
         g.addLayout(row, 3, 0, 1, 3)
-        self.save_btn = QPushButton("💾  Сохранить отрезок  (Ctrl+S)")
+        self.add_range_btn = QPushButton("➕  В сценпак  (R)")
+        self.add_range_btn.setFocusPolicy(Qt.NoFocus)
+        self.add_range_btn.setMinimumHeight(38)
+        self.add_range_btn.setStyleSheet("font-size: 14px; font-weight: bold;")
+        self.add_range_btn.setToolTip("Добавить отрезок [ ] в сценпак — как план из отмеченных "
+                                      "кадров. Потом все сохраняются вместе кнопкой «Экспорт».")
+        self.add_range_btn.clicked.connect(self.add_range_to_pack)
+        self.save_btn = QPushButton("💾  Сохранить один  (Ctrl+S)")
         self.save_btn.setFocusPolicy(Qt.NoFocus)
         self.save_btn.setMinimumHeight(38)
-        self.save_btn.setStyleSheet("font-size: 14px; font-weight: bold;")
+        self.save_btn.setToolTip("Сохранить только этот отрезок отдельным файлом")
         self.save_btn.clicked.connect(self.save_range)
-        g.addWidget(self.save_btn, 4, 0, 1, 3)
-        hint = QLabel("Отрезок можно задать и на таймлайне: тяните скобки [ ] на дорожке фильма "
-                      "или края серой полосы под линейкой.")
+        brow = QHBoxLayout()
+        brow.addWidget(self.add_range_btn, 3)
+        brow.addWidget(self.save_btn, 2)
+        g.addLayout(brow, 4, 0, 1, 3)
+        hint = QLabel("Q — начало, E — конец, R — в сценпак. Так можно набрать несколько отрезков "
+                      "и сохранить все вместе во вкладке «Сценпак и экспорт». Скобки [ ] можно "
+                      "тянуть мышью.")
         hint.setWordWrap(True)
         hint.setStyleSheet("color: gray;")
         g.addWidget(hint, 5, 0, 1, 3)
@@ -507,6 +518,7 @@ class MainWindow(QMainWindow):
             "Home / End — в начало / конец\n\n"
             "Колесо мыши над видео — по кадрам (вниз — вперёд)\n\n"
             "Q (или I, B) — начало отрезка [,  E (или O, N) — конец отрезка ]\n"
+            "R — добавить отрезок в сценпак (потом все сохраняются вместе)\n"
             "Скобки [ ] на дорожке фильма можно тянуть мышью\n"
             "Shift+Q / Shift+E — перейти к началу / концу отрезка\n"
             "P — проиграть отрезок,  Ctrl+S — сохранить отрезок\n\n"
@@ -535,6 +547,7 @@ class MainWindow(QMainWindow):
             "preview": self.preview_range,
             "save": self.save_range,
             "add_mark": self.add_mark,
+            "add_range": self.add_range_to_pack,
             "zoom_in": self.timeline.zoom_in,
             "zoom_out": self.timeline.zoom_out,
             "zoom_fit": self.timeline.zoom_fit,
@@ -909,6 +922,35 @@ class MainWindow(QMainWindow):
             self.in_t = None
         self._update_range()
         self._commit("конец отрезка", before)
+
+    def add_range_to_pack(self):
+        """Отрезок [ ] → план в текущем сценпаке (как найденные по отметкам)."""
+        if not self.info:
+            return
+        if self.in_t is None or self.out_t is None:
+            self.status.setText("Сначала поставьте начало (Q) и конец (E) отрезка.")
+            return
+        if self.task_thread is not None:
+            self.status.setText("Дождитесь окончания задачи.")
+            return
+        fd = 1.0 / self.info.fps
+        start = self.in_t
+        end = self.out_t + fd           # план кончается перед следующим кадром
+        if any(abs(s.start - start) < fd / 2 and abs(s.end - end) < fd / 2
+               for s in self.project.shots):
+            self.status.setText("Этот отрезок уже есть в сценпаке.")
+            return
+        before = self._snapshot()
+        name = f"План {self.project.next_shot_number():02d}"
+        self.project.shots.append(Shot(start=start, end=end, name=name))
+        self.in_t = self.out_t = None   # скобки убираем — можно ставить следующий
+        self.project.save()
+        self._update_range()
+        self._refresh_pack(select=len(self.project.shots) - 1)
+        self._commit("отрезок в сценпак", before)
+        self.status.setText(f"{name} добавлен в сценпак «{self.project.pack.name}» "
+                            f"({format_time(end - start)[3:]}). Всего планов: "
+                            f"{len(self.project.shots)}. Ctrl+Z — отменить.")
 
     def clear_range(self):
         before = self._snapshot() if self.info else None
