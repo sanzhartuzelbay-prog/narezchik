@@ -1,0 +1,93 @@
+"""Точка входа: запускает окно программы."""
+import os
+import sys
+import traceback
+from pathlib import Path
+
+FROZEN = bool(getattr(sys, "frozen", False))   # запущен установленный Нарезчик.exe
+if FROZEN:
+    # папка программы может быть недоступна для записи — лог кладём в %APPDATA%\Нарезчик
+    LOG = Path(os.environ.get("APPDATA", Path.home())) / "Нарезчик" / "cutter.log"
+    ICON = Path(sys._MEIPASS) / "icon.ico"
+else:
+    LOG = Path(__file__).resolve().parent / "cutter.log"
+    ICON = Path(__file__).resolve().parent / "packaging" / "icon.ico"
+
+
+def _show_fatal(text):
+    try:
+        LOG.parent.mkdir(parents=True, exist_ok=True)
+        LOG.write_text(text, encoding="utf-8")
+    except OSError:
+        pass
+    try:
+        from PySide6.QtWidgets import QApplication, QMessageBox
+        app = QApplication.instance() or QApplication(sys.argv)
+        box = QMessageBox(QMessageBox.Critical, "Нарезчик — ошибка",
+                          text.strip().splitlines()[-1][:500])
+        box.setDetailedText(text)
+        box.exec()
+    except Exception:
+        print(text)
+
+
+def _dark_theme(app):
+    """Тёмная тема в духе After Effects."""
+    from PySide6.QtGui import QColor, QPalette
+    app.setStyle("Fusion")
+    pal = QPalette()
+    colors = {
+        QPalette.Window: "#232323", QPalette.WindowText: "#d2d2d2",
+        QPalette.Base: "#1b1b1b", QPalette.AlternateBase: "#262626",
+        QPalette.ToolTipBase: "#2e2e2e", QPalette.ToolTipText: "#e0e0e0",
+        QPalette.Text: "#d2d2d2", QPalette.Button: "#333333",
+        QPalette.ButtonText: "#d8d8d8", QPalette.BrightText: "#ff5555",
+        QPalette.Highlight: "#2f6fd8", QPalette.HighlightedText: "#ffffff",
+        QPalette.Link: "#5aa0ff", QPalette.PlaceholderText: "#777777",
+    }
+    for role, c in colors.items():
+        pal.setColor(role, QColor(c))
+    for role in (QPalette.Text, QPalette.ButtonText, QPalette.WindowText):
+        pal.setColor(QPalette.Disabled, role, QColor("#6a6a6a"))
+    app.setPalette(pal)
+
+
+def _excepthook(etype, value, tb):
+    _show_fatal("".join(traceback.format_exception(etype, value, tb)))
+
+
+def main():
+    sys.excepthook = _excepthook
+    from PySide6.QtGui import QIcon
+    from PySide6.QtWidgets import QApplication
+
+    if sys.platform == "win32":
+        # своя группа на панели задач — там будет иконка Нарезчика, а не Python
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Narezchik.Cutter")
+        except Exception:
+            pass
+    app = QApplication(sys.argv)
+    app.setApplicationName("Нарезчик")
+    app.setOrganizationName("Cutter")
+    if ICON.exists():
+        app.setWindowIcon(QIcon(str(ICON)))
+    try:
+        from app import config
+        if config.DARK_THEME:
+            _dark_theme(app)
+        from app.main_window import MainWindow
+        window = MainWindow()
+    except Exception:
+        _show_fatal(traceback.format_exc())
+        return 1
+    window.show()
+    # Файл можно передать аргументом или перетащить на run.bat
+    if len(sys.argv) > 1:
+        window.open_file(sys.argv[1])
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
