@@ -52,10 +52,13 @@ class Project:
     marks / shots / export_name / export_dir — это поля ТЕКУЩЕГО сценпака.
     """
 
-    def __init__(self, film: str = "", packs=None, current: int = 0):
+    def __init__(self, film: str = "", packs=None, current: int = 0,
+                 in_t=None, out_t=None, position=0.0):
         self.film = film
         self.packs = packs or [Pack()]
         self.current = max(0, min(current, len(self.packs) - 1))
+        # где остановились в прошлый раз: отрезок [ ] и место плейхеда
+        self.in_t, self.out_t, self.position = in_t, out_t, position
 
     @property
     def pack(self) -> Pack:
@@ -120,7 +123,9 @@ class Project:
                 packs = [Pack.from_dict(p) for p in data["packs"]]
             else:   # проект старой версии — один сценпак
                 packs = [Pack.from_dict(data)]
-            return cls(film=str(film), packs=packs, current=int(data.get("current", 0)))
+            num = lambda k: float(data[k]) if data.get(k) is not None else None  # noqa: E731
+            return cls(film=str(film), packs=packs, current=int(data.get("current", 0)),
+                       in_t=num("in_t"), out_t=num("out_t"), position=num("position") or 0.0)
         except (OSError, ValueError, TypeError, KeyError):
             return cls(film=str(film))
 
@@ -128,6 +133,7 @@ class Project:
         if not self.film:
             return
         data = {"film": self.film, "current": self.current,
+                "in_t": self.in_t, "out_t": self.out_t, "position": self.position,
                 "packs": [asdict(p) for p in self.packs],
                 # для старых версий программы — поля текущего сценпака
                 **{k: v for k, v in asdict(self.pack).items() if k != "name"}}

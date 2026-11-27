@@ -83,9 +83,14 @@ def main():
         _show_fatal(traceback.format_exc())
         return 1
     window.show()
-    # Файл можно передать аргументом или перетащить на run.bat
+    # Файл можно передать аргументом или перетащить на run.bat;
+    # без аргумента открывается фильм, с которым работали в прошлый раз
     if len(sys.argv) > 1:
         window.open_file(sys.argv[1])
+    else:
+        last = window.settings.value("last_file", "") or ""
+        if last and Path(last).is_file():
+            window.open_file(last)
     return app.exec()
 
 

@@ -569,15 +569,26 @@ class MainWindow(QMainWindow):
             self.task_thread.wait(15000)
         updater.STOP.set()           # прервать недокачанное обновление
         self._stop_update_worker()
+        self._save_state()           # пока плеер жив — запомнить место в фильме
         self.video.shutdown()
-        self._save_state()
         if FROZEN and updater.pending():
             updater.apply_on_exit()  # скачанное обновление ставим при закрытии
         super().closeEvent(e)
 
+    def _remember_film(self):
+        """Запомнить в проекте фильма отрезок [ ] и место плейхеда."""
+        if not self.info or not self.project.film:
+            return
+        self.project.in_t, self.project.out_t = self.in_t, self.out_t
+        try:
+            self.project.position = round(self.now(), 4)
+        except Exception:
+            pass
+        self._save_export_settings()
+
     def _save_state(self):
         """Запомнить настройки окна (при закрытии и перед обновлением)."""
-        self._save_export_settings()
+        self._remember_film()
         self.settings.setValue("volume", self.volume.value())
         self.settings.setValue("out_dir", self.folder_edit.text())
         self.settings.setValue("mode", self.current_mode())
@@ -618,7 +629,9 @@ class MainWindow(QMainWindow):
         if info.video is None:
             self._error("Не удалось открыть файл", "В файле нет видео.")
             return
+        self._remember_film()
         self.settings.setValue("last_dir", str(path.parent))
+        self.settings.setValue("last_file", str(path))
         self.info = info
         self.in_t = self.out_t = None
         self.preview_until = None
@@ -652,6 +665,10 @@ class MainWindow(QMainWindow):
         # отметки и сценпак этого фильма (если с ним уже работали)
         self.project = Project.load(path)
         self._load_pack_ui()
+        # отрезок [ ] и место, где остановились в прошлый раз
+        self.in_t, self.out_t = self.project.in_t, self.project.out_t
+        self._update_range()
+        self._restore_pos = self.project.position or 0.0
 
         self.preview_track.clear()
         self.video.load(path)
@@ -740,6 +757,13 @@ class MainWindow(QMainWindow):
         # от первого видеокадра или от первого звукового) — сводим к одной шкале
         self.offset = self.video.start_time() - self.info.start_time
         self._fill_preview_tracks()
+        pos = getattr(self, "_restore_pos", 0.0)
+        if pos and self.info and 0 < pos < self.info.duration:
+            self.timeline.hold_position(pos)
+            self.seek(pos)
+            self.timeline.view_start = pos - self.timeline.view_len / 2
+            self.timeline._clamp_view()
+        self._restore_pos = 0.0
 
     def _on_position(self, pos):
         t = pos + self.offset
@@ -1118,7 +1142,8 @@ class MainWindow(QMainWindow):
         self.pack_box.setCurrentIndex(self.project.current)
         self.pack_box.blockSignals(False)
         self.export_name.setText(self._default_export_name())
-        self.export_dir.setText(self.project.export_dir)
+        self.export_dir.setText(self.project.export_dir
+                                or self.settings.value("export_dir", "") or "")
         self.undo_stack.clear()     # история — своя для каждого сценпака
         self.redo_stack.clear()
         self._refresh_marks()
@@ -1204,6 +1229,8 @@ class MainWindow(QMainWindow):
             self.project.export_name = self.export_name.text().strip()
             self.project.export_dir = self.export_dir.text().strip()
             self.project.save()
+            if self.project.export_dir:
+                self.settings.setValue("export_dir", self.project.export_dir)
 
     def export_pack(self):
         if not self.info or self.task_thread is not None:
