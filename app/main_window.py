@@ -14,7 +14,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, QSettings, Qt, QThread, Signal
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QComboBox, QFileDialog, QInputDialog,
-                               QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
+                               QFrame, QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
                                QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
                                QProgressBar, QPushButton, QRadioButton, QSlider, QSpinBox,
                                QSplitter, QTabWidget, QTreeWidget, QTreeWidgetItem,
@@ -157,6 +157,7 @@ class MainWindow(QMainWindow):
             edit.returnPressed.connect(self.video.setFocus)
         self.video.setFocus()
 
+        updater.cleanup_old()        # хвосты прошлого обновления
         if config.UPDATE_REPO and config.CHECK_UPDATES_ON_START:
             self.check_updates(silent=True)
 
@@ -257,8 +258,29 @@ class MainWindow(QMainWindow):
         central = QWidget()
         lay = QVBoxLayout(central)
         lay.setContentsMargins(8, 8, 8, 8)
+        lay.addWidget(self._build_update_banner())
         lay.addWidget(split)
         self.setCentralWidget(central)
+
+    def _build_update_banner(self):
+        """Полоска сверху: «Скачиваю обновление…» → «Версия X готова [Перезапустить]»."""
+        self.upd_banner = QFrame()
+        self.upd_banner.setStyleSheet(
+            "QFrame { background: #24406e; border-radius: 6px; }"
+            "QLabel { color: #e8f0ff; } QPushButton { padding: 4px 12px; }")
+        row = QHBoxLayout(self.upd_banner)
+        row.setContentsMargins(10, 6, 10, 6)
+        self.upd_label = QLabel("")
+        self.upd_label.setWordWrap(True)
+        row.addWidget(self.upd_label, 1)
+        self.upd_restart_btn = _btn("⟳  Перезапустить и обновить", self._upd_restart_now,
+                                    "Установить обновление сейчас (несколько секунд)")
+        self.upd_later_btn = _btn("При закрытии", self._upd_later,
+                                  "Обновление установится, когда вы закроете программу")
+        row.addWidget(self.upd_restart_btn)
+        row.addWidget(self.upd_later_btn)
+        self.upd_banner.hide()
+        return self.upd_banner
 
     def _build_range_tab(self):
         w = QWidget()
@@ -545,9 +567,12 @@ class MainWindow(QMainWindow):
                 pass
             self.task_thread.quit()
             self.task_thread.wait(15000)
+        updater.STOP.set()           # прервать недокачанное обновление
         self._stop_update_worker()
         self.video.shutdown()
         self._save_state()
+        if FROZEN and updater.pending():
+            updater.apply_on_exit()  # скачанное обновление ставим при закрытии
         super().closeEvent(e)
 
     def _save_state(self):
@@ -1401,7 +1426,7 @@ class MainWindow(QMainWindow):
         worker.found.connect(self._upd_found)
         worker.failed.connect(self._upd_failed)
         worker.installed.connect(self._upd_installed)
-        worker.progress.connect(self._task_progress)
+        worker.progress.connect(self._upd_progress if FROZEN else self._task_progress)
         self.upd_thread.started.connect(getattr(worker, method))
         self.upd_thread.start()
 
@@ -1429,12 +1454,20 @@ class MainWindow(QMainWindow):
                 QMessageBox.information(self, "Обновления",
                                         f"У вас последняя версия ({self.version}).")
             return
-        self._offer_update(rel)
+        if FROZEN:
+            self._start_bg_download(rel)    # без вопросов: качаем в фоне, потом полоска
+        else:
+            self._offer_update(rel)
 
     def _upd_failed(self, msg):
         self._stop_update_worker()
         if getattr(self, "_upd_installing", False):
             self._upd_installing = False
+            if FROZEN:
+                self.upd_banner.hide()
+                if not self._upd_silent:
+                    QMessageBox.warning(self, "Обновление", f"Не удалось скачать обновление:\n{msg}")
+                return
             self.status.setText("")
             QMessageBox.warning(self, "Обновление", f"Не удалось обновиться:\n{msg}")
         elif not self._upd_silent:
@@ -1462,15 +1495,63 @@ class MainWindow(QMainWindow):
         self._upd_release = rel
         self._run_update_worker(UpdateWorker(rel), "install")
 
+    # ---------- установленная программа: обновление в фоне ----------
+    def _start_bg_download(self, rel):
+        self._upd_release = rel
+        self._upd_installing = True
+        mb = updater.update_size(rel) / 1e6
+        self._upd_text = f"Скачиваю обновление {rel.version}" + (f" ({mb:.0f} МБ)" if mb >= 1
+                                                                else f" ({mb:.1f} МБ)" if mb else "")
+        self.upd_label.setText(self._upd_text + "…")
+        self.upd_restart_btn.hide()
+        self.upd_later_btn.hide()
+        self.upd_banner.setVisible(not self._upd_silent)   # при запуске — молча, до готовности
+        self._run_update_worker(UpdateWorker(rel), "install")
+
+    def _upd_progress(self, p):
+        if self.upd_banner.isVisible() and self._upd_installing:
+            self.upd_label.setText(f"{self._upd_text}… {int(p * 100)}%")
+
+    def _upd_ready(self):
+        rel = self._upd_release
+        notes = rel.notes.replace("\n", " ").strip()
+        if len(notes) > 160:
+            notes = notes[:157] + "…"
+        self.upd_label.setText(f"<b>Готова новая версия {rel.version}</b> (у вас {self.version})"
+                               + (f" — {notes}" if notes else ""))
+        self.upd_restart_btn.show()
+        self.upd_later_btn.show()
+        self.upd_banner.show()
+
+    def _upd_restart_now(self):
+        if self.task_thread is not None:
+            QMessageBox.information(self, "Обновление",
+                                    "Дождитесь окончания сохранения, потом перезапустите.")
+            return
+        self.upd_label.setText("Устанавливаю обновление…")
+        self.upd_restart_btn.setEnabled(False)
+        QApplication.processEvents()
+        self._save_state()
+        self.video.shutdown()
+        try:
+            updater.restart()
+        except Exception as e:  # noqa — например, файл занят антивирусом
+            QMessageBox.warning(self, "Обновление", f"Не удалось установить обновление:\n{e}")
+            os._exit(1)
+
+    def _upd_later(self):
+        self.upd_banner.hide()
+        self.status.setText(f"Версия {self._upd_release.version} установится при закрытии "
+                            f"программы.")
+
     def _upd_installed(self):
         self._stop_update_worker()
         self._upd_installing = False
         if FROZEN:
-            text = (f"Версия {self._upd_release.version} скачана. Программа закроется, "
-                    f"установит обновление и через несколько секунд откроется снова.")
-        else:
-            text = f"Версия {self._upd_release.version} установлена. Программа перезапустится."
-        QMessageBox.information(self, "Обновление", text)
+            self._upd_ready()       # скачано в фоне — показать полоску «Перезапустить»
+            return
+        QMessageBox.information(self, "Обновление", f"Версия {self._upd_release.version} "
+                                                     f"установлена. Программа перезапустится.")
         self._save_state()
         self.video.shutdown()
         updater.restart()
