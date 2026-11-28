@@ -58,6 +58,11 @@ def _excepthook(etype, value, tb):
 
 def main():
     sys.excepthook = _excepthook
+    try:   # скачанное в прошлый раз обновление, которое не успело поставиться
+        from app import updater
+        updater.apply_pending_at_start()
+    except Exception:
+        pass
     from PySide6.QtGui import QIcon
     from PySide6.QtWidgets import QApplication
 

@@ -157,7 +157,10 @@ class MainWindow(QMainWindow):
             edit.returnPressed.connect(self.video.setFocus)
         self.video.setFocus()
 
+        self._started = time.monotonic()
         updater.cleanup_old()        # хвосты прошлого обновления
+        # старый процесс мог ещё не закрыться — добрать хвосты чуть позже
+        QTimer.singleShot(8000, updater.cleanup_old)
         last_ver = self.settings.value("last_version", "") or ""
         if last_ver and last_ver != self.version and updater.is_newer(self.version, last_ver):
             self.status.setText(f"✅ Нарезчик обновлён до версии {self.version}.")
@@ -1629,8 +1632,20 @@ class MainWindow(QMainWindow):
 
     def _upd_ready(self):
         if self.auto_update() and self._upd_silent:
-            # без кнопок: поставится само при закрытии программы
             self.upd_banner.hide()
+            fresh = time.monotonic() - getattr(self, "_started", 0) < 25
+            if (fresh and updater._PENDING_PATCH and self.task_thread is None
+                    and QApplication.activeModalWidget() is None):
+                # только что запустились — сразу перезапуск новой версией (2–3 с);
+                # фильм, место и сценпак откроются те же
+                self.upd_label.setText(f"Обновляю Нарезчик до {self._upd_release.version}…")
+                self.upd_restart_btn.hide()
+                self.upd_later_btn.hide()
+                self.upd_banner.show()
+                updater.log(f"автоперезапуск для {self._upd_release.version}")
+                QTimer.singleShot(700, self._upd_restart_now)
+                return
+            # уже работаете — поставится само при закрытии (или при следующем запуске)
             self.status.setText(f"Обновление {self._upd_release.version} скачано — установится "
                                 f"само, когда закроете программу.")
             return
