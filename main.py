@@ -56,6 +56,29 @@ def _excepthook(etype, value, tb):
     _show_fatal("".join(traceback.format_exception(etype, value, tb)))
 
 
+def _load_plugins(window):
+    """
+    Личные дополнения: файлы *.py из %APPDATA%\\Нарезчик\\plugins, в каждом функция
+    setup(window). У обычных пользователей этой папки нет — программа работает как обычно.
+    """
+    folder = Path(os.environ.get("APPDATA", Path.home())) / "Нарезчик" / "plugins"
+    if not folder.is_dir():
+        return
+    import importlib.util
+    for f in sorted(folder.glob("*.py")):
+        try:
+            spec = importlib.util.spec_from_file_location(f"narezchik_plugin_{f.stem}", f)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            mod.setup(window)
+        except Exception:
+            try:   # сломанный плагин не должен мешать программе
+                with open(LOG, "a", encoding="utf-8") as log:
+                    log.write(f"Плагин {f.name}:\n{traceback.format_exc()}\n")
+            except OSError:
+                pass
+
+
 def main():
     sys.excepthook = _excepthook
     try:   # скачанное в прошлый раз обновление, которое не успело поставиться
@@ -87,6 +110,7 @@ def main():
     except Exception:
         _show_fatal(traceback.format_exc())
         return 1
+    _load_plugins(window)
     window.show()
     # Файл можно передать аргументом или перетащить на run.bat;
     # без аргумента открывается фильм, с которым работали в прошлый раз
