@@ -115,7 +115,7 @@ def main():
     run(["git", "commit", "-q", "-m", f"Версия {ver}"])          # «нечего коммитить» — не ошибка
     if run(["git", "push", "-q"]).returncode:
         fail("не удалось отправить код на GitHub")
-    if run([gh, "release", "create", f"v{ver}", *assets, "--title", f"Нарезчик {ver}",
+    if run([gh, "release", "create", f"v{ver}", *assets, "--title", f"Lumon {ver}",
             "--notes", notes]).returncode:
         fail("не удалось создать релиз")
     print(f"\nГотово: версия {ver} выпущена. Программы обновятся при следующем запуске.")

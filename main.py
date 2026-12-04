@@ -23,7 +23,7 @@ def _show_fatal(text):
     try:
         from PySide6.QtWidgets import QApplication, QMessageBox
         app = QApplication.instance() or QApplication(sys.argv)
-        box = QMessageBox(QMessageBox.Critical, "Нарезчик — ошибка",
+        box = QMessageBox(QMessageBox.Critical, "Lumon — ошибка",
                           text.strip().splitlines()[-1][:500])
         box.setDetailedText(text)
         box.exec()
@@ -32,24 +32,9 @@ def _show_fatal(text):
 
 
 def _dark_theme(app):
-    """Тёмная тема в духе After Effects."""
-    from PySide6.QtGui import QColor, QPalette
-    app.setStyle("Fusion")
-    pal = QPalette()
-    colors = {
-        QPalette.Window: "#232323", QPalette.WindowText: "#d2d2d2",
-        QPalette.Base: "#1b1b1b", QPalette.AlternateBase: "#262626",
-        QPalette.ToolTipBase: "#2e2e2e", QPalette.ToolTipText: "#e0e0e0",
-        QPalette.Text: "#d2d2d2", QPalette.Button: "#333333",
-        QPalette.ButtonText: "#d8d8d8", QPalette.BrightText: "#ff5555",
-        QPalette.Highlight: "#2f6fd8", QPalette.HighlightedText: "#ffffff",
-        QPalette.Link: "#5aa0ff", QPalette.PlaceholderText: "#777777",
-    }
-    for role, c in colors.items():
-        pal.setColor(role, QColor(c))
-    for role in (QPalette.Text, QPalette.ButtonText, QPalette.WindowText):
-        pal.setColor(QPalette.Disabled, role, QColor("#6a6a6a"))
-    app.setPalette(pal)
+    """Единая тёмная тема Нарезчика (цвета, шрифты, кнопки) — см. app/theme.py."""
+    from app import theme
+    theme.apply(app)
 
 
 def _excepthook(etype, value, tb):
@@ -107,14 +92,29 @@ def main():
             _dark_theme(app)
         from app.main_window import MainWindow
         window = MainWindow()
+        if config.DARK_THEME:
+            from app import theme
+            theme.polish(window)
     except Exception:
         _show_fatal(traceback.format_exc())
         return 1
+    try:   # вкладка «Чат» (F12): узел p2p-сети, голос, демонстрация экрана
+        from app import chat_tab
+        chat_tab.setup(window)
+    except Exception:
+        try:
+            with open(LOG, "a", encoding="utf-8") as log:
+                log.write("Чат:\n" + traceback.format_exc() + "\n")
+        except OSError:
+            pass
     _load_plugins(window)
     window.show()
     # Файл можно передать аргументом или перетащить на run.bat;
     # без аргумента открывается фильм, с которым работали в прошлый раз
-    if len(sys.argv) > 1:
+    pg = getattr(window, "_claude_pages", None)
+    if pg is not None and "main" in pg.locked:   # нарезка закрыта — фильмы не открываем
+        pass
+    elif len(sys.argv) > 1:
         window.open_file(sys.argv[1])
     else:
         last = window.settings.value("last_file", "") or ""

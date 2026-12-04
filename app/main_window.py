@@ -109,7 +109,7 @@ class MainWindow(QMainWindow):
     def __init__(self, embed_video=True):
         super().__init__()
         self.version = updater.current_version()
-        self.setWindowTitle(f"Нарезчик {self.version}")
+        self.setWindowTitle(f"Lumon {self.version}")
         self.resize(1320, 900)
         self.setAcceptDrops(True)
         self.settings = QSettings()
@@ -163,7 +163,7 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(8000, updater.cleanup_old)
         last_ver = self.settings.value("last_version", "") or ""
         if last_ver and last_ver != self.version and updater.is_newer(self.version, last_ver):
-            self.status.setText(f"✅ Нарезчик обновлён до версии {self.version}.")
+            self.status.setText(f"✅ Lumon обновлён до версии {self.version}.")
         self.settings.setValue("last_version", self.version)
         if config.UPDATE_REPO and config.CHECK_UPDATES_ON_START:
             self.check_updates(silent=True)
@@ -279,9 +279,7 @@ class MainWindow(QMainWindow):
     def _build_update_banner(self):
         """Полоска сверху: «Скачиваю обновление…» → «Версия X готова [Перезапустить]»."""
         self.upd_banner = QFrame()
-        self.upd_banner.setStyleSheet(
-            "QFrame { background: #24406e; border-radius: 6px; }"
-            "QLabel { color: #e8f0ff; } QPushButton { padding: 4px 12px; }")
+        self.upd_banner.setProperty("role", "banner")   # цвета — в app/theme.py
         row = QHBoxLayout(self.upd_banner)
         row.setContentsMargins(10, 6, 10, 6)
         self.upd_label = QLabel("")
@@ -322,7 +320,8 @@ class MainWindow(QMainWindow):
         self.add_range_btn = QPushButton("➕  В сценпак  (R)")
         self.add_range_btn.setFocusPolicy(Qt.NoFocus)
         self.add_range_btn.setMinimumHeight(38)
-        self.add_range_btn.setStyleSheet("font-size: 14px; font-weight: bold;")
+        self.add_range_btn.setStyleSheet("font-size: 14px;")
+        self.add_range_btn.setProperty("kind", "primary")
         self.add_range_btn.setToolTip("Добавить отрезок [ ] в сценпак — как план из отмеченных "
                                       "кадров. Потом все сохраняются вместе кнопкой «Экспорт».")
         self.add_range_btn.clicked.connect(self.add_range_to_pack)
@@ -339,7 +338,7 @@ class MainWindow(QMainWindow):
                       "и сохранить все вместе во вкладке «Сценпак и экспорт». Скобки [ ] можно "
                       "тянуть мышью.")
         hint.setWordWrap(True)
-        hint.setStyleSheet("color: gray;")
+        hint.setProperty("role", "hint")
         g.addWidget(hint, 5, 0, 1, 3)
         g.setRowStretch(6, 1)
         return w
@@ -419,7 +418,8 @@ class MainWindow(QMainWindow):
         self.export_btn = QPushButton("💾  Экспортировать все планы")
         self.export_btn.setFocusPolicy(Qt.NoFocus)
         self.export_btn.setMinimumHeight(36)
-        self.export_btn.setStyleSheet("font-size: 14px; font-weight: bold;")
+        self.export_btn.setStyleSheet("font-size: 14px;")
+        self.export_btn.setProperty("kind", "primary")
         self.export_btn.clicked.connect(self.export_pack)
         v.addWidget(self.export_btn)
         return w
@@ -512,8 +512,7 @@ class MainWindow(QMainWindow):
             lambda on: self.settings.setValue("auto_update", bool(on)))
         h.addAction("О программе", lambda: QMessageBox.information(
             self, "О программе",
-            f"Нарезчик {self.version}\n\nНарезка видео без потери качества.\n"
-            "Использует ffmpeg и mpv."))
+            f"Lumon {self.version}\n\nЧат, голос и демонстрация экрана."))
 
     def _show_hotkeys(self):
         QMessageBox.information(self, "Горячие клавиши", (
@@ -588,7 +587,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, e):
         if self.task_thread is not None:
-            if QMessageBox.question(self, "Нарезчик",
+            if QMessageBox.question(self, "Lumon",
                                     "Идёт сохранение. Прервать и закрыть программу?") \
                     != QMessageBox.Yes:
                 e.ignore()
@@ -651,7 +650,7 @@ class MainWindow(QMainWindow):
 
     def open_file(self, path):
         if self.task_thread is not None:
-            QMessageBox.information(self, "Нарезчик", "Дождитесь окончания сохранения "
+            QMessageBox.information(self, "Lumon", "Дождитесь окончания сохранения "
                                     "(или нажмите «Отмена»), потом откройте другой файл.")
             return
         path = Path(path)
@@ -670,7 +669,7 @@ class MainWindow(QMainWindow):
         self.in_t = self.out_t = None
         self.preview_until = None
         self.preview_queue = []
-        self.setWindowTitle(f"Нарезчик {self.version} — {path.name}")
+        self.setWindowTitle(f"Lumon {self.version} — {path.name}")
         self.video_label.setText(info.video_summary())
         self.timeline.set_media(info.duration, info.fps, path.name)
         self._update_range()
@@ -1415,12 +1414,12 @@ class MainWindow(QMainWindow):
         if self.task_thread is not None:
             return
         if self.in_t is None and self.out_t is None:
-            QMessageBox.information(self, "Нарезчик",
+            QMessageBox.information(self, "Lumon",
                                     "Поставьте начало (I) и конец (O) отрезка.")
             return
         a, b = self._range_seconds()
         if b < a:
-            QMessageBox.warning(self, "Нарезчик", "Конец отрезка должен быть позже начала.")
+            QMessageBox.warning(self, "Lumon", "Конец отрезка должен быть позже начала.")
             return
         job_data = CutJob(info=self.info, start=a, end=b,
                           audio=self._checked(self.audio_list),
@@ -1638,7 +1637,7 @@ class MainWindow(QMainWindow):
                     and QApplication.activeModalWidget() is None):
                 # только что запустились — сразу перезапуск новой версией (2–3 с);
                 # фильм, место и сценпак откроются те же
-                self.upd_label.setText(f"Обновляю Нарезчик до {self._upd_release.version}…")
+                self.upd_label.setText(f"Обновляю Lumon до {self._upd_release.version}…")
                 self.upd_restart_btn.hide()
                 self.upd_later_btn.hide()
                 self.upd_banner.show()

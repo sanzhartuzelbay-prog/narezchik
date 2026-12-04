@@ -13,8 +13,8 @@ VERSION_INFO.write_text(f"""VSVersionInfo(
                     OS=0x40004, fileType=0x1, subtype=0x0, date=(0, 0)),
   kids=[
     StringFileInfo([StringTable('041904B0', [
-      StringStruct('FileDescription', 'Нарезчик'),
-      StringStruct('ProductName', 'Нарезчик'),
+      StringStruct('FileDescription', 'Lumon'),
+      StringStruct('ProductName', 'Lumon'),
       StringStruct('FileVersion', '{VER}'),
       StringStruct('ProductVersion', '{VER}'),
       StringStruct('OriginalFilename', 'Narezchik.exe')])]),
