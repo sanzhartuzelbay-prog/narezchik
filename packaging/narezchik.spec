@@ -32,6 +32,7 @@ a = Analysis(
         (str(ROOT / "bin" / "libmpv-2.dll"), "bin"),
         (str(ROOT / "VERSION"), "."),
         (str(ROOT / "packaging" / "icon.ico"), "."),
+        (str(ROOT / "app" / "trt_worker"), "trt_worker"),   # движок TensorRT для «Плавности»
     ],
     hiddenimports=["mpv"],
     excludes=["tkinter", "py7zr", "PySide6.QtWebEngineCore", "PySide6.QtWebEngineWidgets",

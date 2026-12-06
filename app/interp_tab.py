@@ -38,6 +38,9 @@ class _Worker(QObject):
         try:
             if self.kind == "install":
                 interp.install(self.payload, self.progress.emit, self.status.emit)
+            elif self.kind == "install_trt":
+                from . import interp_trt
+                interp_trt.install(interp.CANCEL, self.progress.emit, self.status.emit)
             else:
                 total = len(self.payload)
                 for k, (row, job) in enumerate(self.payload):
@@ -145,6 +148,14 @@ class InterpPage(QWidget):
         cols.addLayout(side, 2)
 
         rcard, rl = _card("Нейросеть")
+        self.engine = QComboBox()
+        self.engine.addItem("Vulkan — работает сразу", "vulkan")
+        self.engine.addItem("TensorRT (NVIDIA) — в 3–5 раз быстрее", "trt")
+        self.engine.setToolTip("TensorRT считает на тензорных ядрах RTX и держит кадры в памяти.\n"
+                               "Один раз нужно скачать ~4 ГБ (PyTorch, CUDA, TensorRT), модель RIFE 4.26.")
+        self._restore_combo(self.engine, "interp/engine", "vulkan")
+        self.engine.currentIndexChanged.connect(self._refresh_rife)
+        rl.addWidget(self.engine)
         self.model = QComboBox()
         for key, name in interp.MODELS:
             self.model.addItem(name, key)
@@ -231,6 +242,7 @@ class InterpPage(QWidget):
 
     def _save(self):
         self.st.setValue("interp/model", self.model.currentData())
+        self.st.setValue("interp/engine", self.engine.currentData())
         self.st.setValue("interp/mode", self.mode.currentData())
         self.st.setValue("interp/slowmo", self.slowmo.isChecked())
         self.st.setValue("interp/scenes", self.scenes.isChecked())
@@ -267,8 +279,34 @@ class InterpPage(QWidget):
             self._set_out(d)
             self._save()
 
+    def _trt(self):
+        return self.engine.currentData() == "trt"
+
+    def _ready(self):
+        if self._trt():
+            from . import interp_trt
+            return interp_trt.installed()
+        return interp.installed(self.model.currentData())
+
     def _refresh_rife(self):
         m = self.model.currentData()
+        self.model.setEnabled(not self._trt())
+        if self._trt():
+            from . import interp_trt
+            self.model.setToolTip("В режиме TensorRT всегда RIFE 4.26")
+            if interp_trt.installed():
+                self.rife_state.setText("✅ TensorRT готов (RIFE 4.26). Первый запуск под новое "
+                                        "разрешение готовит движок несколько минут.")
+                self.install_btn.hide()
+            else:
+                ok = interp_trt.is_nvidia()
+                self.rife_state.setText("Один раз скачать ~4 ГБ (займёт ~7 ГБ на диске C:)." if ok else
+                                        "⚠ Видеокарта NVIDIA не найдена — TensorRT не заработает.")
+                self.install_btn.setText("⬇ Установить TensorRT (~4 ГБ)")
+                self.install_btn.show()
+            return
+        self.model.setToolTip("")
+        self.install_btn.setText("⬇ Скачать RIFE (~15 МБ)")
         if interp.installed(m):
             self.rife_state.setText("✅ Готово к работе (видеокарта через Vulkan)")
             self.install_btn.hide()
@@ -383,13 +421,22 @@ class InterpPage(QWidget):
 
     def install(self):
         self._save()
+        if self._trt():
+            if QMessageBox.question(self, "Плавность",
+                                    "Скачать TensorRT для видеокарты NVIDIA?\n\n"
+                                    "Будет загружено около 4 ГБ (Python, PyTorch с CUDA, TensorRT, "
+                                    "модель RIFE 4.26), на диске C: займёт около 7 ГБ. "
+                                    "Это делается один раз.") != QMessageBox.Yes:
+                return
+            self._run("install_trt", None)
+            return
         self._run("install", [self.model.currentData()])
 
     def start(self):
         if self.thread is not None:
             return
         m = self.model.currentData()
-        if not interp.installed(m):
+        if not self._ready():
             self.install()
             return
         if self.list.count() == 0:
@@ -408,7 +455,8 @@ class InterpPage(QWidget):
                              target_fps=float(mode[3:]) if mode.startswith("fps") else 60.0,
                              slowmo=self.slowmo.isChecked(), model=m,
                              scene_detect=self.scenes.isChecked(),
-                             quality=int(self.quality.currentData()))
+                             quality=int(self.quality.currentData()),
+                             engine=self.engine.currentData())
             out = Path(interp.default_out(job))
             if d.get("label"):
                 out = out.with_name(f"{_safe(d['label'])} [{job.tag()} RIFE].mp4")
@@ -436,11 +484,14 @@ class InterpPage(QWidget):
         self.thread = self.worker = None
         self._busy(False)
         self._refresh_rife()
-        if kind == "install":
+        if kind in ("install", "install_trt"):
             if err:
                 self._fail(err, details)
             else:
-                self.status.setText("✅ RIFE скачан. Можно делать плавным.")
+                self.status.setText("✅ TensorRT установлен. Можно делать плавным." if kind == "install_trt"
+                                    else "✅ RIFE скачан. Можно делать плавным.")
+                if kind == "install_trt":
+                    self._notify("TensorRT установлен")
             return
         if done:
             self.open_btn.show()

@@ -184,6 +184,7 @@ class Job:
     scene_threshold: float = 0.3    # 0..1, чем меньше — тем больше склеек находится
     out_path: str = ""
     quality: int = 18               # CQ/CRF: меньше — лучше и тяжелее
+    engine: str = "vulkan"          # vulkan (rife-ncnn-vulkan) / trt (TensorRT, NVIDIA)
 
     def tag(self):
         """Короткая метка для имени файла: x2, 60fps, slowmo_x4."""
@@ -289,6 +290,27 @@ def _gpu_threads(pixels, log):
     return n
 
 
+_NVENC_OK = {}
+
+
+def _encoders(info, quality):
+    """Кодировщики по порядку: NVENC (если видеокарта его даёт), потом процессорный."""
+    big = info.width > 4096 or info.height > 4096
+    nv = "hevc_nvenc" if big else "h264_nvenc"
+    cpu = (["-c:v", "libx265", "-preset", "medium", "-crf", str(quality)] if big else
+           ["-c:v", "libx264", "-preset", "medium", "-crf", str(quality - 2)])
+    if nv not in _NVENC_OK:
+        try:
+            r = subprocess.run([find_tool("ffmpeg"), "-hide_banner", "-v", "error", "-f", "lavfi",
+                                "-i", "color=black:s=256x256:d=0.1", "-c:v", nv, "-f", "null", "-"],
+                               capture_output=True, timeout=20, creationflags=_NO_WINDOW)
+            _NVENC_OK[nv] = r.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            _NVENC_OK[nv] = False
+    gpu = ["-c:v", nv, "-preset", "p5", "-rc", "vbr", "-cq", str(quality), "-b:v", "0"]
+    return [gpu, cpu] if _NVENC_OK[nv] else [cpu]
+
+
 class _Bg:
     """Процесс в фоне (ffmpeg достаёт кадры), stderr копится, склейки сцен разбираются на лету."""
 
@@ -350,7 +372,7 @@ def run(job: Job, progress=None, status=None, log=None):
     log = log or (lambda s: None)
     CANCEL.clear()
     exe, mdir = exe_path(), model_dir(job.model)
-    if exe is None or mdir is None:
+    if job.engine != "trt" and (exe is None or mdir is None):
         raise ToolError("RIFE не установлен", "Нажмите «Скачать RIFE».")
     info = probe(job.src)
     if info.video is None:
@@ -381,13 +403,27 @@ def run(job: Job, progress=None, status=None, log=None):
 
     # место: все кадры исходника + до двух кусков результата (PNG ≈ половина сырого RGB)
     frame_b = pixels * 3 * 0.55
-    need = (n_est + 2 * (c + u) * float(q) + c) * frame_b
+    need = (n_est + 2 * (c + u) * float(q) + c) * frame_b if job.engine != "trt" else 0
     work = out.parent / f".lumon_rife_{uuid.uuid4().hex[:8]}"
     free = shutil.disk_usage(out.parent).free
     if need > free * 0.9:
         raise ToolError(f"Мало места на диске {out.anchor}: нужно ~{need / 1e9:.1f} ГБ, "
                         f"свободно {free / 1e9:.1f} ГБ",
                         "Выберите отрезок короче или папку на другом диске.")
+    if job.engine == "trt":
+        from . import interp_trt
+        work.mkdir(parents=True)
+        try:
+            interp_trt.run(job, info, rate, q, out_rate, a, dur, out, _encoders(info, job.quality),
+                           progress, status, log, CANCEL, work)
+            progress(1.0)
+            status(f"✅ Готово: {out.name} ({float(out_rate):.3f} к/с, TensorRT)")
+            return str(out)
+        except BaseException:
+            CANCEL.set()
+            raise
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
     fin = work / "in"
     fin.mkdir(parents=True)
     ff = find_tool("ffmpeg")
@@ -410,12 +446,7 @@ def run(job: Job, progress=None, status=None, log=None):
 
         procs = _gpu_threads(pixels, log)
         fr = f"{out_rate.numerator}/{out_rate.denominator}"
-        encs = [["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", str(job.quality),
-                 "-b:v", "0"],
-                ["-c:v", "libx264", "-preset", "medium", "-crf", str(job.quality - 2)]]
-        if info.width > 4096 or info.height > 4096:
-            encs[0][1] = "hevc_nvenc"
-            encs[1] = ["-c:v", "libx265", "-preset", "medium", "-crf", str(job.quality)]
+        encs = _encoders(info, job.quality)
         enc_ok = []                       # выбранный кодировщик (определяется на первом куске)
 
         def encode(folder, seg):
