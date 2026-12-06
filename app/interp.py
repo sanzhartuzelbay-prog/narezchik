@@ -284,7 +284,9 @@ def _gpu_threads(pixels, log):
     """
     per_mb = max(600, pixels * 3.8e9 / (3840 * 2160) / 2**20)   # ~3,8 ГБ на поток для 4K
     free = _free_vram_mb()
-    cap = 1 if pixels > 2560 * 1440 else 2
+    # 4K — 1 поток, 1440p — 2, 1080p и меньше — до 4: на 1080p с двумя потоками видеокарта
+    # загружена лишь на 75–90% (замер 2026-12-06: ~42 к/с на RTX 4070 Super, 2 ГБ видеопамяти)
+    cap = 1 if pixels > 2560 * 1440 else (2 if pixels > 1920 * 1088 else 4)
     n = cap if free is None else max(1, min(cap, int(free * 0.85 // per_mb)))
     log(f"Видеопамять свободно: {free} МБ, потоков RIFE: {n}")
     return n
@@ -507,7 +509,7 @@ def run(job: Job, progress=None, status=None, log=None):
                 numframe = int(round(count * q)) if last else int(count * q)
                 keep = numframe if last else int(c * q)
                 rcmd = [str(exe), "-i", str(cin), "-o", str(cout), "-m", str(mdir),
-                        "-n", str(numframe), "-j", f"2:{procs}:4", "-f", "%08d.png"]
+                        "-n", str(numframe), "-j", f"{min(4, procs + 1)}:{procs}:{2 * procs + 2}", "-f", "%08d.png"]
                 if uhd:
                     rcmd.append("-u")
                 base_made = made
