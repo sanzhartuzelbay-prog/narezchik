@@ -170,7 +170,7 @@ class Job:
     src: str
     start: float | None = None      # отрезок, сек; None — весь файл
     end: float | None = None
-    mode: str = "x2"                # x2 / x3 / x4 / fps
+    mode: str = "x2"                # x2 … x10 / fps
     target_fps: float = 60.0        # для mode == "fps"
     slowmo: bool = False            # вместо повышения FPS — замедление (FPS как у исходника)
     model: str = DEFAULT_MODEL
@@ -280,7 +280,7 @@ def run(job: Job, progress=None, status=None, log=None):
 
     # место на диске: кадры PNG до и после (грубо — половина сырого RGB на кадр)
     n_est = int(dur * float(rate)) + 2
-    mult = {"x2": 2, "x3": 3, "x4": 4}.get(job.mode) or max(1.0, job.target_fps / float(rate))
+    mult = int(job.mode[1:]) if job.mode != "fps" else max(1.0, job.target_fps / float(rate))
     need = n_est * (1 + mult) * info.width * info.height * 3 * 0.55
     work = out.parent / f".lumon_rife_{uuid.uuid4().hex[:8]}"
     free = shutil.disk_usage(out.parent).free

@@ -19,8 +19,7 @@ from .pages import pages
 
 VIDEO_EXT = (".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v", ".ts", ".m2ts", ".wmv", ".flv", ".mpg")
 
-MODES = [("x2", "×2  (24 → 48 к/с)"), ("x3", "×3"), ("x4", "×4"),
-         ("fps60", "До 60 к/с"), ("fps120", "До 120 к/с")]
+MODES = [f"x{k}" for k in range(2, 11)] + ["fps60", "fps120"]
 QUALITY = [(18, "Высокое"), (14, "Максимальное (файл больше)"), (23, "Компактное")]
 
 
@@ -130,7 +129,7 @@ class InterpPage(QWidget):
                 ("✂ Отрезок из «Нарезки»", self.add_range,
                  "Отрезок между «Начало» и «Конец» открытого фильма (без отрезка — весь фильм)"),
                 ("🎞 План сценпака", self.add_shot, "Выбранный план в списке сценпака"),
-                ("Убрать", self.remove_selected, ""), ("Очистить", self.list.clear, "")):
+                ("Убрать", self.remove_selected, ""), ("Очистить", self.clear_list, "")):
             b = QPushButton(text)
             b.clicked.connect(lambda *_, s=slot: s())
             if tip:
@@ -163,8 +162,10 @@ class InterpPage(QWidget):
         scard, sl = _card("Настройки")
         sl.addWidget(QLabel("Сколько кадров:"))
         self.mode = QComboBox()
-        for key, name in MODES:
-            self.mode.addItem(name, key)
+        for key in MODES:
+            self.mode.addItem(key, key)
+        self.src_fps = None
+        self._label_modes()
         self._restore_combo(self.mode, "interp/mode", "x2")
         sl.addWidget(self.mode)
         self.slowmo = QCheckBox("Замедление вместо плавности (slow-mo, без звука)")
@@ -236,6 +237,26 @@ class InterpPage(QWidget):
         self.st.setValue("interp/quality", self.quality.currentData())
         self.st.setValue("interp/out_dir", self.out_dir)
 
+    def _label_modes(self):
+        """Подписи «2x → 48 к/с»: итоговый FPS по первому видео в списке (без видео — по 24 к/с)."""
+        fps = None
+        for row in range(self.list.count()) if hasattr(self, "list") else ():
+            fps = self.list.item(row).data(Qt.UserRole).get("fps")
+            if fps:
+                break
+        base = fps or 24.0
+        src = f"{base:.3g}" if fps else "24"
+        for i in range(self.mode.count()):
+            key = self.mode.itemData(i)
+            if key.startswith("fps"):
+                text = f"До {key[3:]} к/с"
+            else:
+                k = int(key[1:])
+                text = f"{k}x  →  {base * k:.4g} к/с"
+            self.mode.setItemText(i, text)
+        self.mode.setToolTip(f"Итоговый FPS посчитан для {src} к/с"
+                             + ("" if fps else " (добавьте видео — посчитаю по нему)"))
+
     def _set_out(self, d):
         self.out_dir = d
         self.out_label.setText(f"Сохранять в: {d}" if d else "Сохранять рядом с исходным видео")
@@ -265,9 +286,14 @@ class InterpPage(QWidget):
         if label:
             text += f"   «{label}»"
         it = QListWidgetItem(text)
-        it.setData(Qt.UserRole, {"src": src, "start": start, "end": end, "label": label})
+        try:
+            fps = probe(src).fps
+        except Exception:
+            fps = None
+        it.setData(Qt.UserRole, {"src": src, "start": start, "end": end, "label": label, "fps": fps})
         it.setToolTip(src)
         self.list.addItem(it)
+        self._label_modes()
 
     def add_files(self, files):
         for f in files:
@@ -327,6 +353,11 @@ class InterpPage(QWidget):
     def remove_selected(self):
         for it in self.list.selectedItems():
             self.list.takeItem(self.list.row(it))
+        self._label_modes()
+
+    def clear_list(self):
+        self.list.clear()
+        self._label_modes()
 
     # ------------------------------------------------------------ работа
     def _busy(self, on):
