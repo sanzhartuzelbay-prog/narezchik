@@ -102,9 +102,8 @@ def build_model(cfg, device, dtype, pw, ph, scale):
     return flownet, encode, "TensorRT"
 
 
-def main():
-    with open(sys.argv[1], encoding="utf-8") as f:
-        cfg = json.load(f)
+def process(cfg, cache):
+    """Одно задание. cache — уже загруженные движки {(pw, ph, scale): (flownet, encode, имя)}."""
     w, h = cfg["width"], cfg["height"]
     rate = Fraction(cfg["rate"])
     q = Fraction(cfg["factor"])
@@ -120,7 +119,12 @@ def main():
     pad = (0, pw - w, 0, ph - h)
     need_pad = pw != w or ph != h
 
-    flownet, encode, engine = build_model(cfg, device, dtype, pw, ph, scale)
+    key = (pw, ph, scale)
+    if key not in cache:
+        cache.clear()                       # другой размер — старый движок больше не нужен
+        torch.cuda.empty_cache()
+        cache[key] = build_model(cfg, device, dtype, pw, ph, scale)
+    flownet, encode, engine = cache[key]
     say("INFO", f"Движок: {engine}, {torch.cuda.get_device_name(device)}, {pw}×{ph}, scale {scale}")
 
     tdiv = torch.tensor([(pw - 1.0) / 2.0, (ph - 1.0) / 2.0], dtype=torch.float, device=device)
@@ -281,5 +285,35 @@ def main():
     say("INFO", f"Кадров исходника: {i + 1}, новых: {done}, склеек: {len([c for c in cuts if c > 0])}")
 
 
+def serve():
+    """
+    Режим очереди: модель и движок грузятся один раз на все файлы. В stdin приходят пути
+    к JSON-заданиям (по строке), после каждого в stderr пишется «DONE 0» или «DONE 1».
+    Пустой stdin (Lumon закрыл его или закрылся сам) — выход.
+    """
+    import traceback
+    cache = {}
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            break
+        path = line.decode("utf-8").strip()
+        if not path:
+            continue
+        try:
+            with open(path, encoding="utf-8") as f:
+                process(json.load(f), cache)
+            say("DONE", "0")
+        except BaseException as e:  # noqa
+            msg = str(e) if isinstance(e, SystemExit) else traceback.format_exc()
+            for ln in (msg or "ошибка").splitlines():
+                say("ERR", ln)
+            say("DONE", "1")
+
+
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] == ["--serve"]:
+        serve()
+    else:
+        with open(sys.argv[1], encoding="utf-8") as f:
+            process(json.load(f), {})

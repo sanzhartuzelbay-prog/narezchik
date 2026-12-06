@@ -56,6 +56,10 @@ class _Worker(QObject):
         except Exception as e:   # noqa
             import traceback
             err, details = f"Неожиданная ошибка: {e}", traceback.format_exc()
+        finally:
+            if self.kind == "jobs":
+                from . import interp_trt
+                interp_trt.shutdown()       # отпустить видеокарту после очереди
         self.finished.emit(done, err, details)
 
 

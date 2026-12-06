@@ -11,6 +11,7 @@ import json
 import os
 import shutil
 import subprocess
+import threading
 import time
 import urllib.request
 import uuid
@@ -182,9 +183,73 @@ def install(cancel, progress, status, log=lambda s: None):
 
 
 # ------------------------------------------------------------------ расчёт
+class _Server:
+    """
+    Один процесс TensorRT на всю очередь: torch, веса и движок грузятся один раз,
+    а не на каждый файл (это 8–9 с на файл). Задания — пути к JSON в stdin.
+    """
+
+    def __init__(self, log):
+        cmd = [str(PY), "-u", str(worker_dir() / "worker.py"), "--serve"]
+        log(_cmdline(cmd))
+        self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.PIPE, text=True, encoding="utf-8",
+                                  errors="replace", creationflags=_NO_WINDOW, bufsize=1)
+        self.lines = []
+        self.t = threading.Thread(target=self._read, daemon=True)
+        self.t.start()
+
+    def _read(self):
+        for line in self.p.stderr:
+            self.lines.append(line.rstrip())
+
+    def alive(self):
+        return self.p.poll() is None
+
+    def submit(self, cfg_path):
+        self.lines.clear()
+        self.p.stdin.write(str(cfg_path) + "\n")
+        self.p.stdin.flush()
+
+    def close(self):
+        try:
+            self.p.stdin.close()            # воркер дочитает stdin до конца и выйдет сам
+            self.p.wait(10)
+        except Exception:  # noqa
+            pass
+        self.kill()
+
+    def kill(self):
+        if self.p.poll() is None:
+            if os.name == "nt":                 # вместе с его ffmpeg (декодер и кодировщик)
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(self.p.pid)],
+                               capture_output=True, creationflags=_NO_WINDOW)
+            self.p.kill()
+            self.p.wait()
+
+
+_SRV = None
+
+
+def shutdown():
+    """Очередь закончилась — отпустить видеокарту и память."""
+    global _SRV
+    if _SRV is not None:
+        _SRV.close()
+        _SRV = None
+
+
+def _server(log):
+    global _SRV
+    if _SRV is None or not _SRV.alive():
+        _SRV = _Server(log)
+    return _SRV
+
+
 def run(job, info, rate, q, out_rate, a, dur, out, encs, progress, status, log, cancel, work):
-    """Одно задание через TensorRT. Видео без звука → work/video.mkv, потом звук → out."""
-    from .interp import _Bg, _check
+    """Одно задание через TensorRT: кадры → TensorRT → кодировщик, звук сразу в тот же файл."""
+    global _SRV
+    from .interp import _check
     if not installed():
         raise ToolError("TensorRT не установлен", "Нажмите «Установить TensorRT».")
     ff = find_tool("ffmpeg")
@@ -203,10 +268,16 @@ def run(job, info, rate, q, out_rate, a, dur, out, encs, progress, status, log, 
             "-map", "[o]", "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
     if job.scene_detect:
         dec += ["-map", "[s]", "-f", "null", "-"]
-    video = work / "video.mkv"
     enc = [ff, "-hide_banner", "-nostdin", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
-           "-s", f"{w}x{h}", "-framerate", fr, "-i", "-"] + encs[0] + \
-          ["-pix_fmt", "yuv420p", "-color_range", "tv", str(video)]
+           "-s", f"{w}x{h}", "-framerate", fr, "-i", "-"]
+    amap = []
+    if info.audio and not job.slowmo:      # звук берётся прямо из исходника, без второго прохода
+        if job.start is not None:
+            enc += ["-ss", f"{a:.3f}"]
+        enc += ["-t", f"{dur:.3f}", "-i", job.src]
+        amap = ["-map", "1:a:0", "-c:a", "aac", "-b:a", "192k"]
+    enc += ["-map", "0:v"] + amap + encs[0] + \
+        ["-pix_fmt", "yuv420p", "-color_range", "tv", "-movflags", "+faststart", str(out)]
     cfg = {"width": w, "height": h, "rate": f"{rate.numerator}/{rate.denominator}",
            "factor": f"{q.numerator}/{q.denominator}", "weights": str(WEIGHTS),
            "engines": str(ENGINES), "decode_cmd": dec, "encode_cmd": enc, "trt": True,
@@ -215,26 +286,27 @@ def run(job, info, rate, q, out_rate, a, dur, out, encs, progress, status, log, 
     cfg_path.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
     log(_cmdline(dec))
     log(_cmdline(enc))
-    p = _Bg([str(PY), "-u", str(worker_dir() / "worker.py"), str(cfg_path)], log)
+    fresh = _SRV is None or not _SRV.alive()
+    if fresh:
+        status("Запускаю TensorRT…")
+    srv = _server(log)
+    started = time.time()
+    srv.submit(cfg_path)
     t0 = None
-    tail = []
-
-    def take():
-        batch = p.lines[:]
-        del p.lines[:len(batch)]
-        tail.extend(batch)
-        del tail[:-60]
-        return batch
+    errs, tail = [], []
+    result = None
+    ok = False
     try:
-        while True:
-            finished = p.done()
+        while result is None:
             _check()
-            for line in take():
+            batch = srv.lines[:]
+            del srv.lines[:len(batch)]
+            for line in batch:
                 if line.startswith("PROG "):
                     d, t = (int(x) for x in line.split()[1:3])
                     if t0 is None:
                         t0 = time.time() - 0.001
-                    progress(0.97 * d / max(1, t))
+                    progress(0.99 * d / max(1, t))
                     if d > 5:
                         left = (time.time() - t0) / d * (t - d)
                         fps = d / (time.time() - t0)
@@ -244,26 +316,31 @@ def run(job, info, rate, q, out_rate, a, dur, out, encs, progress, status, log, 
                     status(line[6:])
                 elif line.startswith("INFO "):
                     log(line[5:])
-            if finished:
-                break
-            time.sleep(0.25)
-        p.t.join(3)
-        for line in take():
-            if line.startswith("INFO "):
-                log(line[5:])
-        if p.p.returncode != 0:
-            msg = [x for x in tail if not x.startswith(("PROG ", "STAGE "))]
-            raise ToolError("TensorRT завершился с ошибкой", "\n".join(msg[-40:]))
+                elif line.startswith("ERR "):
+                    errs.append(line[4:])
+                elif line.startswith("DONE "):
+                    result = line[5:].strip()
+                    break
+                else:
+                    tail.append(line)
+                    del tail[:-40]
+            if result is None and not srv.alive():
+                srv.t.join(3)
+                tail += [x for x in srv.lines if not x.startswith(("PROG ", "STAGE "))]
+                result = "1"
+            if result is None:
+                time.sleep(0.2)
+        if result != "0":
+            raise ToolError("TensorRT завершился с ошибкой", "\n".join((errs or tail)[-40:]))
+        ok = True
     finally:
-        p.kill()
-    status("Добавляю звук…")
-    cmd = [ff, "-hide_banner", "-nostdin", "-y", "-i", str(video)]
-    audio = []
-    if info.audio and not job.slowmo:
-        if job.start is not None:
-            cmd += ["-ss", f"{a:.3f}"]
-        cmd += ["-t", f"{dur:.3f}", "-i", job.src]
-        audio = ["-map", "1:a:0", "-c:a", "aac", "-b:a", "192k", "-shortest"]
-    cmd += ["-map", "0:v", "-c:v", "copy", "-movflags", "+faststart"] + audio + [str(out)]
-    from .interp import _run
-    _run(cmd, log, None, "ffmpeg (звук)")
+        if not ok:                          # отмена или ошибка — процесс не переиспользуем
+            srv.kill()
+            _SRV = None
+            for _ in range(10):             # недописанный файл этого запуска — убрать
+                try:
+                    if out.exists() and out.stat().st_mtime >= started - 1:
+                        out.unlink()
+                    break
+                except OSError:
+                    time.sleep(0.3)         # ffmpeg ещё не отпустил файл
