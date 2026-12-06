@@ -22,11 +22,11 @@ from .ffmpeg_tools import APP_DIR, _NO_WINDOW
 FFMPEG = str(APP_DIR / "bin" / ("ffmpeg.exe" if os.name == "nt" else "ffmpeg"))
 CHUNK = 188 * 7
 
-QUALITY = {
-    "720p · 15 к/с": (1280, 15, "1500k"),
-    "1080p · 30 к/с": (1920, 30, "4000k"),
-    "480p · 10 к/с (слабый интернет)": (854, 10, "700k"),
+QUALITY = {                     # подпись → (высота, кадров в секунду, битрейт)
+    "720p · 30 к/с": (720, 30, "2500k"),
+    "1080p · 60 к/с": (1080, 60, "6000k"),
 }
+DEFAULT_QUALITY = "720p · 30 к/с"
 
 
 class ScreenSender(QObject):
@@ -37,30 +37,38 @@ class ScreenSender(QObject):
         self.node = node
         self.proc = None
         self._want = False
+        self.local = None            # local(chunk) — показать свой стрим себе
+        self.encoder = ""
 
     @property
     def active(self):
         return self.proc is not None and self.proc.poll() is None
 
-    def _cmd(self, monitor, quality, dda=True):
-        width, fps, rate = QUALITY.get(quality, QUALITY["720p · 15 к/с"])
-        scale = f"scale='min({width},iw)':-2"
-        enc = ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
-               "-b:v", rate, "-maxrate", rate, "-bufsize", rate, "-g", str(fps * 2),
-               "-pix_fmt", "yuv420p", "-f", "mpegts", "-muxdelay", "0", "-flush_packets", "1", "-"]
-        if dda:
-            src = ["-f", "lavfi", "-i",
-                   f"ddagrab=output_idx={monitor}:framerate={fps},hwdownload,format=bgra,{scale},format=yuv420p"]
-        else:
-            src = ["-f", "gdigrab", "-framerate", str(fps), "-i", "desktop", "-vf", scale]
-        return [FFMPEG, "-hide_banner", "-loglevel", "error", "-nostdin"] + src + enc
+    def _cmds(self, monitor, quality):
+        """Варианты по очереди: видеокарта NVIDIA → процессор → старый способ захвата."""
+        h, fps, rate = QUALITY.get(quality, QUALITY[DEFAULT_QUALITY])
+        scale = f"scale=-2:'min({h},ih)':flags=bicubic"
+        common = ["-b:v", rate, "-maxrate", rate, "-bufsize", str(int(rate[:-1]) // 2) + "k",
+                  "-g", str(fps * 2), "-bf", "0", "-f", "mpegts", "-muxdelay", "0", "-flush_packets", "1", "-"]
+        nvenc = ["-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ull", "-rc", "cbr", "-zerolatency", "1"]
+        x264 = ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-pix_fmt", "yuv420p"]
+        dda = ["-f", "lavfi", "-i",
+               f"ddagrab=output_idx={monitor}:framerate={fps},hwdownload,format=bgra,{scale},format=nv12"]
+        gdi = ["-f", "gdigrab", "-framerate", str(fps), "-i", "desktop", "-vf", scale]
+        base = [FFMPEG, "-hide_banner", "-loglevel", "error", "-nostdin"]
+        return [("видеокарта", base + dda + nvenc + common),
+                ("процессор", base + dda + x264 + common),
+                ("процессор, GDI", base + gdi + x264 + common)]
 
-    def start(self, monitor=0, quality="720p · 15 к/с"):
+    def start(self, monitor=0, quality=DEFAULT_QUALITY):
         self.stop()
         self._want = True
-        self._launch(self._cmd(monitor, quality, True), fallback=self._cmd(monitor, quality, False))
+        self.node.share_label = quality.replace(" к/с", "")
+        self._launch(self._cmds(monitor, quality))
 
-    def _launch(self, cmd, fallback=None):
+    def _launch(self, variants):
+        name, cmd = variants[0]
+        self.encoder = name
         try:
             self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                          stdin=subprocess.DEVNULL, creationflags=_NO_WINDOW, bufsize=0)
@@ -68,9 +76,9 @@ class ScreenSender(QObject):
             self.proc = None
             self.stopped.emit(f"Не удалось запустить ffmpeg: {e}")
             return
-        threading.Thread(target=self._pump, args=(self.proc, fallback), daemon=True).start()
+        threading.Thread(target=self._pump, args=(self.proc, variants[1:]), daemon=True).start()
 
-    def _pump(self, proc, fallback):
+    def _pump(self, proc, rest):
         seq, sent = 0, 0
         buf = b""
         out = proc.stdout
@@ -80,8 +88,12 @@ class ScreenSender(QObject):
                 break
             buf += data
             while len(buf) >= CHUNK:
-                self.node.send_video(seq, buf[:CHUNK])
+                chunk = buf[:CHUNK]
                 buf = buf[CHUNK:]
+                self.node.send_video(seq, chunk)
+                loc = self.local
+                if loc is not None:
+                    loc(chunk)
                 seq += 1
                 sent += 1
         err = b""
@@ -92,8 +104,8 @@ class ScreenSender(QObject):
         if self.proc is not proc:
             return
         self.proc = None
-        if self._want and sent == 0 and fallback:      # ddagrab не завёлся — снимаем через GDI
-            self._launch(fallback)
+        if self._want and sent == 0 and rest:      # этот способ не завёлся — следующий
+            self._launch(rest)
             return
         if self._want:
             self._want = False

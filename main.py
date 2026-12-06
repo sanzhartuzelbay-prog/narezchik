@@ -37,6 +37,44 @@ def _dark_theme(app):
     theme.apply(app)
 
 
+def _migrate_shortcuts():
+    """
+    Программа переименована в Lumon. Обновление заплаткой не трогает ярлыки, поэтому один раз
+    переименовываем «Нарезчик.lnk» в «Пуске» и на рабочем столе и обновляем кэш иконок Windows.
+    """
+    if not FROZEN or sys.platform != "win32":
+        return
+    flag = LOG.parent / "lumon_shortcuts.done"
+    if flag.exists():
+        return
+    import subprocess
+    home = Path(os.environ.get("USERPROFILE", Path.home()))
+    folders = [Path(os.environ.get("APPDATA", home)) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+               home / "Desktop", home / "OneDrive" / "Desktop", home / "OneDrive" / "Рабочий стол"]
+    for d in folders:
+        old, new = d / "Нарезчик.lnk", d / "Lumon.lnk"
+        try:
+            if old.exists() and not new.exists():
+                old.rename(new)
+        except OSError:
+            pass
+    # явно прописываем иконку в ярлыки — иначе Windows показывает старую из кэша
+    ps = ("$s=New-Object -ComObject WScript.Shell;$e='" + sys.executable.replace("'", "''") + "';"
+          + "".join("if(Test-Path '{0}'){{$l=$s.CreateShortcut('{0}');$l.IconLocation=$e+',0';$l.Save()}};"
+                    .format(str(d / "Lumon.lnk").replace("'", "''")) for d in folders)
+          + "ie4uinit.exe -show")
+    try:
+        subprocess.Popen(["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps],
+                         creationflags=0x08000000)
+    except OSError:
+        pass
+    try:
+        flag.parent.mkdir(parents=True, exist_ok=True)
+        flag.write_text("ok", encoding="utf-8")
+    except OSError:
+        pass
+
+
 def _excepthook(etype, value, tb):
     _show_fatal("".join(traceback.format_exception(etype, value, tb)))
 
@@ -98,6 +136,15 @@ def main():
     except Exception:
         _show_fatal(traceback.format_exc())
         return 1
+    try:   # вкладка «Плавность» (F7): интерполяция кадров RIFE
+        from app import interp_tab
+        interp_tab.setup(window)
+    except Exception:
+        try:
+            with open(LOG, "a", encoding="utf-8") as log:
+                log.write("Плавность:\n" + traceback.format_exc() + "\n")
+        except OSError:
+            pass
     try:   # вкладка «Чат» (F12): узел p2p-сети, голос, демонстрация экрана
         from app import chat_tab
         chat_tab.setup(window)
@@ -107,6 +154,10 @@ def main():
                 log.write("Чат:\n" + traceback.format_exc() + "\n")
         except OSError:
             pass
+    try:
+        _migrate_shortcuts()
+    except Exception:
+        pass
     _load_plugins(window)
     window.show()
     # Файл можно передать аргументом или перетащить на run.bat;

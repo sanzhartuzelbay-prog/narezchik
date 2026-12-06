@@ -26,6 +26,18 @@ FRAME = 320 * 2              # 20 мс, 16 бит, моно
 CODEC_ADPCM = 1
 PLAY_AHEAD = FRAME * 4       # держим в динамиках ~80 мс
 MAX_QUEUE = 8                # не больше 160 мс отставания от говорящего
+TARGET_RMS = 2600.0          # к этой громкости подтягивается голос каждого
+
+
+def _fade(frame, up):
+    """Плавное нарастание или затухание кадра (убирает щелчки на краях фразы)."""
+    import array
+    a = array.array("h", frame)
+    n = len(a)
+    for i in range(n):
+        k = i / n if up else 1 - i / n
+        a[i] = int(a[i] * k)
+    return a.tobytes()
 
 
 def available():
@@ -80,6 +92,9 @@ class VoiceEngine(QObject):
         self._rc_in = self._rc_out = None
         self._noise = 300.0
         self._hang = 0
+        self._agc = 1.0
+        self._was_talking = False
+        self._limit = 1.0
         self.me_speaking = False
         self._speak_shown = set()
         self.timer = QTimer(self)
@@ -188,6 +203,17 @@ class VoiceEngine(QObject):
         if not talking:
             self._enc_state = None
             return
+        # выравнивание громкости: тихий микрофон подтягиваем, громкий приглушаем (медленно)
+        if loud:
+            want = max(0.5, min(4.0, TARGET_RMS / max(rms, 1)))
+            self._agc += (want - self._agc) * 0.05
+        if self._agc != 1.0:
+            frame = audioop.mul(frame, 2, self._agc)
+        if self._hang == 15 and not self._was_talking:     # мягкое начало — без щелчка
+            frame = _fade(frame, True)
+        elif self._hang == 1:                                # мягкий конец
+            frame = _fade(frame, False)
+        self._was_talking = self._hang > 1
         st = self._enc_state or (0, 0)
         adp, self._enc_state = audioop.lin2adpcm(frame, 2, self._enc_state)
         payload = bytes([CODEC_ADPCM]) + struct.pack(">hB", st[0], st[1]) + adp
@@ -224,7 +250,7 @@ class VoiceEngine(QObject):
         ratio = self._ratio(self.out_fmt)
         queued = self.sink.bufferSize() - self.sink.bytesFree()
         while queued < PLAY_AHEAD * ratio:
-            mix = None
+            frames = []
             for p in list(self.peers.values()):
                 if not p.started:
                     if len(p.q) >= 2:
@@ -237,9 +263,8 @@ class VoiceEngine(QObject):
                 pcm = p.q.popleft()
                 if p.gain != 1.0:
                     pcm = audioop.mul(pcm, 2, p.gain)
-                mix = pcm if mix is None else audioop.add(mix, pcm, 2)
-            if mix is None or self.deafened:
-                mix = b"\x00" * FRAME
+                frames.append(pcm)
+            mix = self._mix(frames) if frames and not self.deafened else b"\x00" * FRAME
             out = self._from_16k_mono(mix)
             n = self.sink_io.write(out)
             if n <= 0:
@@ -249,6 +274,21 @@ class VoiceEngine(QObject):
         if sp != self._speak_shown:
             self._speak_shown = sp
             self.speakingChanged.emit()
+
+    def _mix(self, frames):
+        """Несколько голосов сразу: запас по громкости и мягкий ограничитель вместо хрипа."""
+        if len(frames) == 1:
+            mix = frames[0]
+        else:
+            k = 1.0 / (1.0 + 0.35 * (len(frames) - 1))
+            mix = audioop.mul(frames[0], 2, k)
+            for f in frames[1:]:
+                mix = audioop.add(mix, audioop.mul(f, 2, k), 2)
+        peak = audioop.max(mix, 2)
+        want = min(1.0, 26000.0 / peak) if peak else 1.0
+        # атака сразу, отпускание плавно — громкость не «прыгает»
+        self._limit = want if want < self._limit else self._limit + (want - self._limit) * 0.02
+        return audioop.mul(mix, 2, self._limit) if self._limit < 0.999 else mix
 
     def _from_16k_mono(self, pcm):
         f = self.out_fmt

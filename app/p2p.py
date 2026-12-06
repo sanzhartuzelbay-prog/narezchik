@@ -198,7 +198,8 @@ class Node:
         self.rooms = {}               # tag -> Room
         self.voice_room = None        # tag комнаты, где включён голос
         self.share_room = None
-        self.watching = {}            # tag -> peer_id, чей экран смотрим
+        self.watching = {}            # tag -> {peer_id}, чьи экраны смотрим (можно несколько)
+        self.share_label = ""         # «720p · 30» — подпись стрима для других
         self.watchers = set()         # (tag, peer_id) — кто смотрит наш экран
         self.muted = False
         self.sock = None
@@ -441,7 +442,7 @@ class Node:
         elif typ == T_VIDEO and len(body) > 10:
             pid = body[:6].hex()
             self._touch(room, pid, addr)
-            if self.watching.get(room.tag) == pid:
+            if pid in self.watching.get(room.tag, ()):
                 self.on_video(room.code, pid, body[10:])
 
     def _touch(self, room, pid, addr):
@@ -467,7 +468,8 @@ class Node:
                 room.peers[pid] = {"addr": addr, "name": str(m.get("name", "?"))[:24],
                                    "voice": bool(m.get("voice")), "share": bool(m.get("share")),
                                    "muted": bool(m.get("muted")), "seen": time.time(),
-                                   "av": str(m.get("av") or "")[:12], "own": bool(m.get("own"))}
+                                   "av": str(m.get("av") or "")[:12], "own": bool(m.get("own")),
+                                   "sq": str(m.get("sq") or "")[:24]}
             if m.get("you") and not _is_private(addr[0]):
                 self.ext_addr = tuple(m["you"])
             if new or m.get("re"):
@@ -479,7 +481,7 @@ class Node:
                 for h in room.history[-40:]:
                     self._send_ctrl(room, {"t": "msg", "id": self.pid, "m": h}, addr)
                 self.on_event("peers", room.code, self.peers(room.code))
-            elif any(old.get(k) != room.peers[pid][k] for k in ("voice", "share", "name", "muted", "av")):
+            elif any(old.get(k) != room.peers[pid][k] for k in ("voice", "share", "name", "muted", "av", "sq")):
                 self.on_event("peers", room.code, self.peers(room.code))
             for ip, port in (m.get("peers") or [])[:20]:
                 a = (str(ip), int(port))
@@ -537,7 +539,7 @@ class Node:
         peers = [list(p["addr"]) for p in room.peers.values() if now - p["seen"] < 60][:20]
         h = {"t": "hello", "id": self.pid, "name": self.name, "peers": peers,
              "voice": self.voice_room == room.tag, "share": self.share_room == room.tag,
-             "muted": self.muted, "re": reply}
+             "muted": self.muted, "re": reply, "sq": self.share_label if self.share_room == room.tag else ""}
         if self.hello_extra:
             try:
                 h.update(self.hello_extra())
@@ -645,27 +647,26 @@ class Node:
             self.watchers.clear()
         self.broadcast_hello()
 
-    def watch(self, code, peer_id):
-        """peer_id=None — перестать смотреть."""
+    def watch(self, code, peer_id, on=True):
+        """Начать или перестать смотреть стрим участника."""
         r = self.room(code)
-        if r is None:
+        if r is None or not peer_id:
             return
-        old = self.watching.get(r.tag)
-        if old and old != peer_id and old in r.peers:
-            self._send_ctrl(r, {"t": "watch", "id": self.pid, "on": False}, r.peers[old]["addr"])
-        if peer_id:
-            self.watching[r.tag] = peer_id
-            if peer_id in r.peers:
-                self._send_ctrl(r, {"t": "watch", "id": self.pid, "on": True}, r.peers[peer_id]["addr"])
+        cur = self.watching.setdefault(r.tag, set())
+        if on:
+            cur.add(peer_id)
         else:
-            self.watching.pop(r.tag, None)
+            cur.discard(peer_id)
+        if peer_id in r.peers:
+            self._send_ctrl(r, {"t": "watch", "id": self.pid, "on": bool(on)}, r.peers[peer_id]["addr"])
 
     def refresh_watch(self):
         """Раз в несколько секунд напоминаем, что смотрим (на случай потери пакета)."""
-        for tag, pid in list(self.watching.items()):
+        for tag, pids in list(self.watching.items()):
             r = self.rooms.get(tag)
-            if r and pid in r.peers:
-                self._send_ctrl(r, {"t": "watch", "id": self.pid, "on": True}, r.peers[pid]["addr"])
+            for pid in list(pids):
+                if r and pid in r.peers:
+                    self._send_ctrl(r, {"t": "watch", "id": self.pid, "on": True}, r.peers[pid]["addr"])
 
     def send_video(self, seq, chunk):
         r = self.rooms.get(self.share_room) if self.share_room else None

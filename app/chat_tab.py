@@ -12,9 +12,9 @@ import base64
 import hashlib
 
 from PySide6.QtCore import QObject, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QColor, QFont, QGuiApplication, QIcon, QPainter, QPainterPath, QPixmap
+from PySide6.QtGui import QAction, QColor, QCursor, QFont, QGuiApplication, QIcon, QPainter, QPainterPath, QPixmap
 from PySide6.QtMultimedia import QMediaDevices
-from PySide6.QtWidgets import (QApplication, QComboBox, QFileDialog, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
+from PySide6.QtWidgets import (QApplication, QFileDialog, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
                                QListWidget, QListWidgetItem, QMenu, QProgressBar, QPushButton, QSplitter,
                                QStackedWidget, QTextBrowser, QToolButton, QVBoxLayout, QWidget)
 
@@ -111,9 +111,8 @@ class ChatController(QObject):
         from .screenshare import ScreenSender
         self.voice = VoiceEngine(self.node, self)
         self.sender = ScreenSender(self.node, self)
-        self.view = None
+        self.views = {}                       # peer_id -> ScreenView (чьи стримы смотрим, и свой)
         self.voice_code = None
-        self.watch = None                     # (room, peer_id, name)
         self.netEvent.connect(self._on_net)
         # --- ник, аватарка и разрешение на нарезку
         self.access = acc.Access(self.node.pid)
@@ -253,8 +252,8 @@ class ChatController(QObject):
             self.voice.on_audio(pid, seq, payload)
 
     def _on_video(self, room, pid, chunk):
-        v = self.view
-        if v is not None and self.watch and self.watch[1] == pid:
+        v = self.views.get(pid)
+        if v is not None:
             v.feed(chunk)
 
     # -------------------------------------------- события сети в главном потоке
@@ -271,10 +270,11 @@ class ChatController(QObject):
             if self.page is not None:
                 self.page.on_msg(room, data, here)
         elif kind == "peers":
-            if self.watch and self.watch[0] == room:
-                p = next((x for x in data if x["id"] == self.watch[1]), None)
-                if p is None or not p.get("share"):
-                    self.stop_watch()
+            if room == self.voice_code:
+                live = {x["id"] for x in data if x.get("share") and x.get("voice")}
+                for pid in list(self.views):
+                    if pid != self.node.pid and pid not in live:
+                        self.stop_watch(pid)
             if self.page is not None:
                 self.page.on_peers(room, data)
         elif kind == "status":
@@ -311,51 +311,79 @@ class ChatController(QObject):
         if self.voice_code is None:
             return
         self.stop_share()
+        for pid in list(self.views):
+            self.stop_watch(pid)
         self.voice.stop()
         self.node.set_voice(None)
         self.voice_code = None
+        if self.page is not None:
+            self.page.refresh_stage()
 
-    def start_share(self, room, monitor, quality):
-        self.node.set_share(room)
+    def start_share(self, monitor, quality):
+        if self.voice_code is None:
+            return
+        self.node.share_label = quality.replace(" к/с", "")
+        self.node.set_share(self.voice_code)
+        if self.page is not None:
+            self.page.refresh_stage()           # появится своя плитка стрима
+            t = self.page.stage.stream_tile(self.node.pid)
+            if t is not None:
+                v = t.ensure_view()
+                self.views[self.node.pid] = v
+                v.play()
+                t.set_watching(True)
+                self.sender.local = v.feed     # свой стрим виден и себе
         self.sender.start(monitor, quality)
+        if self.page is not None:
+            self.page.stage.set_sharing(True)
 
     def stop_share(self):
+        self.sender.local = None
         self.sender.stop()
         self.node.set_share(None)
+        v = self.views.pop(self.node.pid, None)
+        if v is not None:
+            v.stop()
+        if self.page is not None:
+            self.page.stage.set_sharing(False)
+            self.page.refresh_stage()
 
-    def start_watch(self, room, pid, name):
-        if self.view is None:
+    def start_watch(self, pid):
+        if self.voice_code is None or self.page is None:
             return
-        self.stop_watch()
-        self.watch = (room, pid, name)
-        if self.page is not None:
-            self.page.show_screen(name)
-        self.node.watch(room, pid)
-        self.view.play()
+        t = self.page.stage.stream_tile(pid)
+        if t is None:
+            return
+        v = t.ensure_view()
+        self.views[pid] = v
+        v.play()
+        t.set_watching(True)
+        self.node.watch(self.voice_code, pid, True)
 
-    def stop_watch(self):
-        if self.watch:
-            self.node.watch(self.watch[0], None)
-        self.watch = None
-        if self.view is not None:
-            self.view.stop()
+    def stop_watch(self, pid):
+        if self.voice_code:
+            self.node.watch(self.voice_code, pid, False)
+        v = self.views.pop(pid, None)
+        if v is not None:
+            v.stop()
         if self.page is not None:
-            if getattr(self.page, "_full", False):
-                self.page._fullscreen()
-            self.page.show_screen(None)
+            t = self.page.stage.stream_tile(pid)
+            if t is not None:
+                t.set_watching(False)
+            if self.page.full_key == "s:" + pid:
+                self.page.toggle_full(None)
 
     def shutdown(self):
         try:
             self.stop_share()
             self.voice.stop()
-            if self.view is not None:
-                self.view.shutdown()
+            if self.page is not None:
+                self.page.stage.shutdown()
         finally:
             self.node.stop()
 
     def make_page(self):
         self.page = ChatPage(self)
-        self.view = self.page.screen
         return self.page
 
 
@@ -445,15 +473,8 @@ class ChatPage(QWidget):
         self.voice_btn.clicked.connect(self._toggle_voice)
         cv.addWidget(self.voice_btn)
         row = QHBoxLayout()
-        self.mute_btn = _btn("🎙 Микрофон", checkable=True, tip="Выключить свой микрофон")
-        self.mute_btn.toggled.connect(self._mute)
-        row.addWidget(self.mute_btn)
-        self.deaf_btn = _btn("🔈 Звук", checkable=True, tip="Выключить звук от других")
-        self.deaf_btn.toggled.connect(self._deaf)
-        row.addWidget(self.deaf_btn)
         dev = QToolButton()
-        dev.setText("⚙")
-        dev.setToolTip("Микрофон и динамики")
+        dev.setText("⚙ Микрофон и динамики")
         dev.setPopupMode(QToolButton.InstantPopup)
         self.dev_menu = QMenu(dev)
         self.dev_menu.aboutToShow.connect(self._fill_devices)
@@ -465,42 +486,25 @@ class ChatPage(QWidget):
         self.level.setTextVisible(False)
         self.level.setFixedHeight(5)
         cv.addWidget(self.level)
-        cv.addWidget(_label("🖥 Демонстрация экрана", "muted"))
-        self.monitor = QComboBox()
-        self.quality = QComboBox()
-        from .screenshare import QUALITY
-        self.quality.addItems(list(QUALITY))
-        cv.addWidget(self.monitor)
-        cv.addWidget(self.quality)
-        self.share_btn = _btn("🖥 Показать экран", checkable=True)
-        self.share_btn.toggled.connect(self._toggle_share)
-        cv.addWidget(self.share_btn)
-        self.watchers_lbl = _label("", "hint")
-        cv.addWidget(self.watchers_lbl)
         lv.addWidget(card)
         split.addWidget(left)
 
         # --- центр: экран + сообщения
         center = QSplitter(Qt.Vertical)
-        scr = QWidget()
-        sv = QVBoxLayout(scr)
-        sv.setContentsMargins(0, 0, 0, 0)
-        hdr = QHBoxLayout()
-        self.screen_title = _label("", "accent")
-        hdr.addWidget(self.screen_title, 1)
-        b = _btn("⛶", kind="ghost", tip="Во весь экран (Esc — назад)")
-        b.clicked.connect(self._fullscreen)
-        hdr.addWidget(b)
-        b = _btn("✕ Закрыть", kind="ghost")
-        b.clicked.connect(self.ctrl.stop_watch)
-        hdr.addWidget(b)
-        sv.addLayout(hdr)
-        from .screenshare import ScreenView
-        self.screen = ScreenView()
-        sv.addWidget(self.screen, 1)
-        self.screen_box = scr
-        scr.hide()
-        center.addWidget(scr)
+        from .voice_stage import Stage
+        self.stage = Stage()
+        self.stage.hide()
+        self.stage.micToggled.connect(lambda on: (self.ctrl.voice.set_muted(on), self._fill_voice()))
+        self.stage.deafToggled.connect(lambda on: (self.ctrl.voice.set_deafened(on), self._fill_voice()))
+        self.stage.shareRequested.connect(self.ctrl.start_share)
+        self.stage.shareStop.connect(self.ctrl.stop_share)
+        self.stage.leave.connect(self._leave_voice)
+        self.stage.watch.connect(self.ctrl.start_watch)
+        self.stage.unwatch.connect(self.ctrl.stop_watch)
+        self.stage.fullRequested.connect(lambda k: self.toggle_full(None if self._full else k))
+        self.stage.devices.connect(lambda: (self._fill_devices(), self.dev_menu.exec(QCursor.pos())))
+        center.addWidget(self.stage)
+        self.center = center
 
         msgs = QWidget()
         mv = QVBoxLayout(msgs)
@@ -533,11 +537,7 @@ class ChatPage(QWidget):
         rv.addWidget(self.people_lbl)
         self.people = QListWidget()
         self.people.setIconSize(QSize(28, 28))
-        self.people.itemDoubleClicked.connect(self._watch_item)
         rv.addWidget(self.people, 1)
-        self.watch_btn = _btn("👁 Смотреть экран", tip="Выбери того, у кого 🖥, и нажми")
-        self.watch_btn.clicked.connect(lambda: self._watch_item(self.people.currentItem()))
-        rv.addWidget(self.watch_btn)
         if ctrl.access.is_owner:
             self.cut_btn = _btn("✂ Дать нарезку", tip="Открыть выбранному человеку вкладку «Нарезка»")
             self.cut_btn.clicked.connect(self._toggle_cut)
@@ -547,14 +547,17 @@ class ChatPage(QWidget):
                             "Голос — лучше в наушниках.", "hint"))
         split.addWidget(right)
         split.setSizes([230, 700, 200])
-        self._around = [left, right, msgs, self.status, self.name_edit]
+        self._around = [left, right, msgs, self.status, self.name_edit, self.stage.title]
+        self.full_key = None
+        self._full = False
+
         split.setStretchFactor(1, 1)
 
         self.ctrl.voice.levelChanged.connect(self.level.setValue)
         self.ctrl.voice.speakingChanged.connect(self._fill_voice)
         self.ctrl.voice.error.connect(lambda t: self._system(t))
         self.ctrl.sender.stopped.connect(self._share_stopped)
-        self._fill_monitors()
+        self.ctrl.voice.speakingChanged.connect(self.refresh_stage)
         self._fill_rooms()
         self._update_voice_ui()
         ctrl.accessChanged.connect(self._on_access)
@@ -738,6 +741,7 @@ class ChatPage(QWidget):
                           else f"{p['addr'][0]}:{p['addr'][1]}")
             self.people.addItem(it)
         self._fill_voice()
+        self.refresh_stage()
         if hasattr(self, "cut_btn"):
             self._update_cut_btn()
 
@@ -770,16 +774,20 @@ class ChatPage(QWidget):
         self.status.setText(f"{net} · в этой комнате онлайн: {n} · порт {st['port']}")
 
     def on_watchers(self, n):
-        self.watchers_lbl.setText(f"Смотрят: {n}" if self.ctrl.sender.active else "")
+        self.stage.share.setToolTip(f"Остановить показ экрана · смотрят: {n}")
 
-    # -------------------------------------------- голос
     def _toggle_voice(self):
         if self.ctrl.voice_code == self.room:
-            self.ctrl.leave_voice()
-            self.share_btn.setChecked(False)
-        else:
-            if self.ctrl.join_voice(self.room):
-                self._system("Ты в голосе. Лучше в наушниках, иначе друзья услышат себя.")
+            self._leave_voice()
+            return
+        if self.ctrl.join_voice(self.room):
+            self._system("Ты в голосе. Лучше в наушниках, иначе друзья услышат себя.")
+        self._update_voice_ui()
+
+    def _leave_voice(self):
+        self.ctrl.leave_voice()
+        self.stage.mic.setChecked(False)
+        self.stage.deaf.setChecked(False)
         self._update_voice_ui()
 
     def _update_voice_ui(self):
@@ -788,19 +796,85 @@ class ChatPage(QWidget):
         self.voice_btn.setText("📴 Выйти из голоса" if here else
                                ("🎧 Перейти в голос этой комнаты" if inside else "🎧 Войти в голос"))
         theme.mark(self.voice_btn, kind="ghost" if here else "primary")
-        for b in (self.mute_btn, self.deaf_btn, self.share_btn):
-            b.setEnabled(inside)
+        self.refresh_stage()
         self._fill_voice()
 
-    def _mute(self, on):
-        self.ctrl.voice.set_muted(on)
-        self.mute_btn.setText("🔇 Микрофон выкл." if on else "🎙 Микрофон")
-        self._fill_voice()
+    def refresh_stage(self):
+        """Плитки голосового экрана: участники голоса и их стримы."""
+        vc = self.ctrl.voice_code
+        show = vc is not None and vc == self.room
+        if show and not self.stage.isVisible():
+            self.stage.setVisible(True)
+            h = max(400, self.center.height())
+            self.center.setSizes([int(h * 0.72), int(h * 0.28)])   # голосовой экран — главный
+        elif not show:
+            self.stage.setVisible(False)
+            return
+        r = self.node.room(vc)
+        self.stage.title.setText("🔊 " + self._room_label(vc).lstrip("#🌐 "))
+        speaking = self.ctrl.voice.speaking()
+        me_pid = self.node.pid
+        items, streams = [], []
+        av = self.ctrl.my_avatar
+        items.append({"key": "u:" + me_pid, "kind": "user", "name": self.node.name,
+                      "pixmap": lambda side, a=av, n=self.node.name: avatar_pixmap(a, me_pid, n, side),
+                      "avatar": avatar_file(av) if av else None, "color": _color(me_pid),
+                      "muted": self.ctrl.voice.muted or self.ctrl.voice.deafened,
+                      "speaking": self.ctrl.voice.me_speaking})
+        if self.node.share_room == (r.tag if r else None):
+            streams.append({"key": "s:" + me_pid, "kind": "stream", "name": self.node.name + " (ты)",
+                            "quality": self.node.share_label, "own": True})
+        for p in sorted(self.peer_cache.get(vc, []), key=lambda x: x["name"].lower()):
+            if not p.get("voice"):
+                continue
+            pa = p.get("av") or ""
+            items.append({"key": "u:" + p["id"], "kind": "user", "name": p["name"],
+                          "pixmap": lambda side, a=pa, i=p["id"], n=p["name"]: avatar_pixmap(a, i, n, side),
+                          "avatar": avatar_file(pa) if pa and avatar_file(pa).exists() else None,
+                          "color": _color(p["id"]), "muted": p.get("muted"), "speaking": p["id"] in speaking})
+            if p.get("share"):
+                streams.append({"key": "s:" + p["id"], "kind": "stream", "name": p["name"],
+                                "quality": p.get("sq", "")})
+        self.stage.sync(streams + items)
 
-    def _deaf(self, on):
-        self.ctrl.voice.set_deafened(on)
-        self.deaf_btn.setText("🔇 Звук выкл." if on else "🔈 Звук")
-        self._fill_voice()
+    def toggle_full(self, key):
+        """Стрим во весь монитор: прячем всё вокруг и разворачиваем окно (mpv не трогаем)."""
+        main = self.ctrl.main
+        on = key is not None and not self._full
+        self._full = on
+        self.full_key = key if on else None
+        for w in self._around:
+            w.setVisible(not on)
+        bar = getattr(pages(main), "bar", None)
+        if bar is not None:
+            bar.setVisible(not on)
+        for i in range(self.stage.layout().count()):
+            it = self.stage.layout().itemAt(i)
+            if it.layout() is not None:          # нижняя панель
+                for j in range(it.layout().count()):
+                    w = it.layout().itemAt(j).widget()
+                    if w is not None:
+                        w.setVisible(not on)
+        if self.stage.focus != self.full_key:
+            self.stage.toggle_focus(self.full_key or self.stage.focus)
+        if on:
+            self._was_max = main.isMaximized()
+            main.showFullScreen()
+        elif getattr(self, "_was_max", False):
+            main.showMaximized()
+        else:
+            main.showNormal()
+
+    def keyPressEvent(self, e):
+        if e.key() == Qt.Key_Escape and self._full:
+            self.toggle_full(None)
+            return
+        super().keyPressEvent(e)
+
+    def _share_stopped(self, reason):
+        self.ctrl.stop_share()
+        if reason:
+            self._system(reason)
 
     def _fill_devices(self):
         m = self.dev_menu
@@ -833,79 +907,6 @@ class ChatPage(QWidget):
             self.ctrl.voice.start(self.ctrl._device("mic"), self.ctrl._device("out"))
 
     # -------------------------------------------- экран
-    def _fill_monitors(self):
-        self.monitor.clear()
-        for i, s in enumerate(QGuiApplication.screens()):
-            g = s.geometry()
-            dpr = s.devicePixelRatio()
-            self.monitor.addItem(f"Экран {i + 1} · {int(g.width() * dpr)}×{int(g.height() * dpr)}", i)
-
-    def _toggle_share(self, on):
-        if on:
-            if self.ctrl.voice_code is None:
-                self.share_btn.setChecked(False)
-                return
-            self.ctrl.start_share(self.ctrl.voice_code, self.monitor.currentData() or 0,
-                                  self.quality.currentText())
-            self.share_btn.setText("⏹ Остановить показ")
-            self.watchers_lbl.setText("Смотрят: 0")
-        else:
-            self.ctrl.stop_share()
-            self.share_btn.setText("🖥 Показать экран")
-            self.watchers_lbl.setText("")
-
-    def _share_stopped(self, reason):
-        self.share_btn.blockSignals(True)
-        self.share_btn.setChecked(False)
-        self.share_btn.blockSignals(False)
-        self.share_btn.setText("🖥 Показать экран")
-        self.ctrl.node.set_share(None)
-        if reason:
-            self._system(reason)
-
-    def _watch_item(self, it):
-        if it is None:
-            return
-        pid = it.data(Qt.UserRole)
-        p = next((x for x in self.peer_cache.get(self.room, []) if x["id"] == pid), None)
-        if not p:
-            return
-        if not p.get("share"):
-            self._system(f"{p['name']} сейчас не показывает экран.")
-            return
-        self.ctrl.start_watch(self.room, pid, p["name"])
-
-    def show_screen(self, name):
-        if name:
-            self.screen_title.setText(f"🖥 Экран: {name}  (картинка появится через 1–2 секунды)")
-            self.screen_box.show()
-        else:
-            self.screen_box.hide()
-
-    def _fullscreen(self):
-        """Экран во весь монитор. Сам виджет mpv не трогаем (при смене родителя он гибнет):
-        прячем всё вокруг и разворачиваем главное окно."""
-        main = self.ctrl.main
-        self._full = not getattr(self, "_full", False)
-        for w in self._around:
-            w.setVisible(not self._full)
-        bar = getattr(pages(main), "bar", None)
-        if bar is not None:
-            bar.setVisible(not self._full)
-        if self._full:
-            self._was_max = main.isMaximized()
-            main.showFullScreen()
-        elif self._was_max:
-            main.showMaximized()
-        else:
-            main.showNormal()
-
-    def keyPressEvent(self, e):
-        if e.key() == Qt.Key_Escape and getattr(self, "_full", False):
-            self._fullscreen()
-            return
-        super().keyPressEvent(e)
-
     def showEvent(self, e):
         super().showEvent(e)
         self.ctrl.read_all()
@@ -942,6 +943,7 @@ def apply_access(main, ctrl):
     can = ctrl.access.can_cut()
     pg = pages(main)
     pg.lock("main", not can)
+    pg.lock("interp", not can)                 # «Плавность» — тоже для своих
     pg.main_action.setEnabled(can)
     for a in main.menuBar().actions():
         if a.text() == "Файл":
