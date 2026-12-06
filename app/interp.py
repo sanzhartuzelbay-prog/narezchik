@@ -433,8 +433,9 @@ def run(job: Job, progress=None, status=None, log=None):
     pool = ThreadPoolExecutor(max_workers=1)
     try:
         # ---- кадры + склейки сцен: один проход декодера, идёт в фоне
+        # +eq(n,0): кадр 0 всегда проходит — иначе без единой склейки выход null пуст и ffmpeg падает
         vf = ("[0:v:0]setpts=PTS-STARTPTS,split=2[a][b];[b]scale=320:-2,"
-              f"select='gt(scene,{job.scene_threshold})',showinfo[s]") if job.scene_detect \
+              f"select='gt(scene,{job.scene_threshold})+eq(n,0)',showinfo[s]") if job.scene_detect \
             else "[0:v:0]setpts=PTS-STARTPTS[a]"
         cmd = [ff, "-hide_banner", "-nostdin", "-y"]
         if job.start is not None:
@@ -556,7 +557,7 @@ def run(job: Job, progress=None, status=None, log=None):
             s += c
         status("Собираю видео…")
         pending.result()
-        log(f"Кадров исходника: {n}, новых: {made}, кусков: {idx}, склеек: {len(ext.cut_times)}")
+        log(f"Кадров исходника: {n}, новых: {made}, кусков: {idx}, склеек: {sum(1 for x in ext.cut_times if x > 0)}")
 
         # ---- склеить куски без перекодирования и добавить звук
         lst = work / "list.txt"

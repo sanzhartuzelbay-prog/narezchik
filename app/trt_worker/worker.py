@@ -16,7 +16,9 @@ import math
 import os
 import queue
 import re
+import shutil
 import subprocess
+import tempfile
 import sys
 import threading
 import time
@@ -80,15 +82,23 @@ def build_model(cfg, device, dtype, pw, ph, scale):
         prog = torch.export.export(flownet, fin)
         trt_f = torch_tensorrt.dynamo.compile(prog, fin, device=device, num_avg_timing_iters=4,
                                               min_block_size=1, use_explicit_typing=True)
-        torch_tensorrt.save(trt_f, fpath + ".part", output_format="torchscript", inputs=fin)
-        prog = torch.export.export(encode, ein)
-        trt_e = torch_tensorrt.dynamo.compile(prog, ein, device=device, num_avg_timing_iters=4,
-                                              min_block_size=1, use_explicit_typing=True)
-        torch_tensorrt.save(trt_e, epath + ".part", output_format="torchscript", inputs=ein)
-        os.replace(fpath + ".part", fpath)
-        os.replace(epath + ".part", epath)
-    flownet = torch.jit.load(fpath).eval()
-    encode = torch.jit.load(epath).eval()
+        # C++-часть torch не понимает кириллицу в пути (%APPDATA%\Нарезчик): сохраняем во
+        # временную папку с латинским путём и переносим средствами Python
+        tmpd = tempfile.mkdtemp(prefix="lumon_trt_")
+        try:
+            torch_tensorrt.save(trt_f, os.path.join(tmpd, "f.ts"), output_format="torchscript", inputs=fin)
+            prog = torch.export.export(encode, ein)
+            trt_e = torch_tensorrt.dynamo.compile(prog, ein, device=device, num_avg_timing_iters=4,
+                                                  min_block_size=1, use_explicit_typing=True)
+            torch_tensorrt.save(trt_e, os.path.join(tmpd, "e.ts"), output_format="torchscript", inputs=ein)
+            shutil.move(os.path.join(tmpd, "e.ts"), epath)
+            shutil.move(os.path.join(tmpd, "f.ts"), fpath)
+        finally:
+            shutil.rmtree(tmpd, ignore_errors=True)
+    with open(fpath, "rb") as f:                   # загрузка из файла-объекта — тоже из-за кириллицы
+        flownet = torch.jit.load(f, map_location=device).eval()
+    with open(epath, "rb") as f:
+        encode = torch.jit.load(f, map_location=device).eval()
     return flownet, encode, "TensorRT"
 
 
@@ -251,7 +261,7 @@ def main():
         raise SystemExit("Кодировщик завершился с ошибкой:\n" + "\n".join(enc_tail[-20:]))
     if dec.returncode != 0:
         raise SystemExit("Декодер завершился с ошибкой:\n" + "\n".join(dec_tail[-20:]))
-    say("INFO", f"Кадров исходника: {i + 1}, новых: {done}, склеек: {len(cuts)}")
+    say("INFO", f"Кадров исходника: {i + 1}, новых: {done}, склеек: {len([c for c in cuts if c > 0])}")
 
 
 if __name__ == "__main__":

@@ -74,16 +74,29 @@ def _download(url, dst, cancel, progress=None):
 
 def _pip(args, cancel, status, log, label):
     """pip в отдельном процессе; в строку статуса — его последняя осмысленная строка."""
+    # длинный таймаут и повторы: на файле PyTorch 2,5 ГБ короткий таймаут pip (15 с) обрывал установку
     cmd = [str(PY), "-m", "pip", "--disable-pip-version-check", "--no-cache-dir",
-           "--progress-bar", "off"] + args
+           "--progress-bar", "off", "--no-warn-script-location",
+           "--timeout", "120", "--retries", "10"] + args
     log(_cmdline(cmd))
+    env = dict(os.environ)
+    for k in ("PYTHONHOME", "PYTHONPATH", "PYTHONSTARTUP"):   # не тянуть чужой Python
+        env.pop(k, None)
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                         encoding="utf-8", errors="replace", creationflags=_NO_WINDOW, bufsize=1)
+                         encoding="utf-8", errors="replace", creationflags=_NO_WINDOW, bufsize=1,
+                         env=env)
     tail = []
+    logf = open(ROOT / "install.log", "a", encoding="utf-8")
+    logf.write(time.strftime("\n%Y-%m-%d %H:%M:%S > ") + _cmdline(cmd) + "\n")
     for line in p.stdout:
+        logf.write(line)
+        logf.flush()
         if cancel.is_set():
             p.kill()
             p.wait()
+            logf.close()
             raise Cancelled()
         line = line.strip()
         if not line:
@@ -93,8 +106,15 @@ def _pip(args, cancel, status, log, label):
         if line.startswith(("Downloading", "Collecting", "Installing", "Successfully")):
             status(f"{label}: {line[:110]}")
     p.wait()
+    logf.close()
     if p.returncode != 0:
-        raise ToolError(f"Не удалось установить {label}", "\n".join(tail[-30:]))
+        raise ToolError(f"Не удалось установить {label}",
+                        "\n".join(tail[-30:]) + f"\n\nПолный лог: {ROOT / 'install.log'}")
+
+
+def _has(mod):
+    return subprocess.run([str(PY), "-c", f"import {mod}"], capture_output=True,
+                          creationflags=_NO_WINDOW).returncode == 0
 
 
 def install(cancel, progress, status, log=lambda s: None):
@@ -126,12 +146,18 @@ def install(cancel, progress, status, log=lambda s: None):
             raise ToolError("Не удалось поставить pip", (r.stdout + r.stderr)[-3000:])
     progress(0.05)
     # 3. PyTorch (≈2,5 ГБ) и TensorRT (≈1,5 ГБ)
-    status("Скачиваю PyTorch с CUDA (~2,5 ГБ), это надолго…")
-    _pip(["install", TORCH, "numpy", "--index-url", TORCH_INDEX,
-          "--extra-index-url", "https://pypi.org/simple"], cancel, status, log, "PyTorch")
+    # (уже стоящее не качаем заново — после обрыва установка продолжается с места)
+    if not _has("torch"):
+        status("Скачиваю PyTorch с CUDA (~2,5 ГБ), это надолго…")
+        _pip(["install", TORCH, "numpy", "--index-url", TORCH_INDEX,
+              "--extra-index-url", "https://pypi.org/simple"], cancel, status, log, "PyTorch")
     progress(0.6)
-    status("Скачиваю TensorRT (~1,5 ГБ)…")
-    _pip(["install", TORCH_TRT, "--extra-index-url", TORCH_INDEX], cancel, status, log, "TensorRT")
+    if not _has("torch_tensorrt"):
+        status("Скачиваю TensorRT (~1,5 ГБ)…")
+        # pypi.nvidia.com — там настоящие колёса tensorrt-cu13-libs; на PyPI лежит лишь
+        # «заглушка», которую встроенный Python собрать не может (wheel_stub не найден)
+        _pip(["install", TORCH_TRT, "--extra-index-url", TORCH_INDEX,
+              "--extra-index-url", "https://pypi.nvidia.com"], cancel, status, log, "TensorRT")
     progress(0.92)
     # 4. веса RIFE 4.26
     if not WEIGHTS.exists():
@@ -167,7 +193,7 @@ def run(job, info, rate, q, out_rate, a, dur, out, encs, progress, status, log, 
     vf = "[0:v:0]setpts=PTS-STARTPTS"
     if job.scene_detect:
         vf += (",split=2[a][b];[b]scale=320:-2,"
-               f"select='gt(scene,{job.scene_threshold})',showinfo[s];[a]format=rgb24[o]")
+               f"select='gt(scene,{job.scene_threshold})+eq(n,0)',showinfo[s];[a]format=rgb24[o]")
     else:
         vf += ",format=rgb24[o]"
     dec = [ff, "-hide_banner", "-nostdin", "-loglevel", "info"]
