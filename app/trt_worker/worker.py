@@ -149,8 +149,11 @@ def main():
     inq = queue.Queue(maxsize=8)
 
     def reader():
-        buf = memoryview(bytearray(fsize))
+        # каждый кадр читается прямо в закреплённую (pinned) память: копия на видеокарту
+        # идёт асинхронно, без лишнего bytes(); освобождённые буферы torch переиспользует сам
         while True:
+            t = torch.empty(fsize, dtype=torch.uint8, pin_memory=True)
+            buf = memoryview(t.numpy())
             got = 0
             while got < fsize:
                 r = dec.stdout.readinto(buf[got:])
@@ -160,7 +163,7 @@ def main():
             if got < fsize:
                 inq.put(None)
                 return
-            inq.put(np.frombuffer(bytes(buf), dtype=np.uint8))
+            inq.put(t)
     threading.Thread(target=reader, daemon=True).start()
 
     # ---- кодировщик: сырые кадры в stdin
@@ -182,7 +185,10 @@ def main():
                 item = outq.get()
                 if item is None:
                     break
-                enc.stdin.write(item)
+                data, ev = item
+                if ev is not None:
+                    ev.synchronize()            # ждём только этот кадр, видеокарта считает дальше
+                enc.stdin.write(memoryview(data.numpy()))
         except Exception as e:  # noqa
             werr.append(e)
         finally:
@@ -194,7 +200,7 @@ def main():
     wt.start()
 
     def to_gpu(arr):
-        t = torch.from_numpy(arr).to(device, non_blocking=True).view(h, w, 3)
+        t = arr.to(device, non_blocking=True).view(h, w, 3)
         t = t.permute(2, 0, 1).unsqueeze(0).to(dtype).div_(255.0)
         if need_pad:
             t = F.pad(t, pad)
@@ -203,12 +209,24 @@ def main():
     def to_cpu(t):
         t = t[:, :, :h, :w] if need_pad else t
         t = t.squeeze(0).permute(1, 2, 0).mul(255.0).round_().clamp_(0, 255).to(torch.uint8)
-        return t.contiguous().cpu().numpy().tobytes()
+        host = torch.empty((h, w, 3), dtype=torch.uint8, pin_memory=True)
+        host.copy_(t, non_blocking=True)    # скачивание идёт в очереди видеокарты, не тормозит цикл
+        ev = torch.cuda.Event()
+        ev.record()
+        return host, ev
 
-    def push(data):
+    def push(item):
         if werr:
             raise RuntimeError(f"кодировщик упал: {werr[0]}\n" + "\n".join(enc_tail[-15:]))
-        outq.put(data)
+        outq.put(item)
+
+    tcache = {}
+
+    def tstep(tt):
+        ts = tcache.get(tt)
+        if ts is None:
+            ts = tcache[tt] = torch.full([1, 1, ph, pw], float(tt), dtype=dtype, device=device)
+        return ts
 
     total_est = int(cfg.get("frames_est", 0) * q)
     done = 0
@@ -232,14 +250,13 @@ def main():
             while n * den // num == i:
                 tt = Fraction(n * den % num, num)
                 if tt == 0:
-                    push(cur_raw.tobytes())
+                    push((cur_raw, None))
                 elif nxt_raw is None:
-                    push(cur_raw.tobytes())     # хвост: повторить последний кадр
+                    push((cur_raw, None))       # хвост: повторить последний кадр
                 elif (i + 1) in cuts:
-                    push((cur_raw if tt < Fraction(1, 2) else nxt_raw).tobytes())
+                    push((cur_raw if tt < Fraction(1, 2) else nxt_raw, None))
                 else:
-                    ts = torch.full([1, 1, ph, pw], float(tt), dtype=dtype, device=device)
-                    out = flownet(cur_t, nxt_t, ts, tdiv, grid, cur_f, nxt_f)
+                    out = flownet(cur_t, nxt_t, tstep(tt), tdiv, grid, cur_f, nxt_f)
                     push(to_cpu(out))
                 n += 1
                 done += 1
