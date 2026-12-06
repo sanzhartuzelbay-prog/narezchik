@@ -22,6 +22,7 @@ import time
 import urllib.request
 import uuid
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -288,8 +289,62 @@ def _gpu_threads(pixels, log):
     return n
 
 
+class _Bg:
+    """Процесс в фоне (ffmpeg достаёт кадры), stderr копится, склейки сцен разбираются на лету."""
+
+    def __init__(self, cmd, log):
+        log(_cmdline(cmd))
+        self.cmd = cmd
+        self.p = _popen(cmd)
+        self.lines = []
+        self.cut_times = []
+        self.t = threading.Thread(target=self._read, daemon=True)
+        self.t.start()
+
+    def _read(self):
+        for line in self.p.stderr:
+            line = line.rstrip()
+            if "pts_time:" in line:
+                m = re.search(r"pts_time:\s*([\d.]+)", line)
+                if m:
+                    self.cut_times.append(float(m.group(1)))
+                continue
+            self.lines.append(line)
+            if len(self.lines) > 400:
+                del self.lines[:200]
+
+    def done(self):
+        return self.p.poll() is not None
+
+    def kill(self):
+        if self.p.poll() is None:
+            self.p.kill()
+            self.p.wait()
+
+    def check(self, label):
+        self.p.wait()
+        self.t.join(3)
+        if self.p.returncode != 0:
+            raise ToolError(f"{label} завершился с ошибкой",
+                            "\n".join(self.lines[-40:]) + "\n\n" + _cmdline(self.cmd))
+
+
+def _link(src, dst):
+    try:
+        os.link(src, dst)          # жёсткая ссылка: мгновенно и без лишнего места
+    except OSError:
+        shutil.copyfile(src, dst)
+
+
 def run(job: Job, progress=None, status=None, log=None):
-    """Выполнить задание. Возвращает путь готового файла."""
+    """
+    Выполнить задание конвейером. Возвращает путь готового файла.
+
+    ffmpeg достаёт кадры в фоне; RIFE берёт их кусками (≈480 новых кадров для 4K, ≈1200 для
+    меньших), пока следующий кусок ещё достаётся, а предыдущий уже кодируется в видео.
+    Куски перекрываются на u кадров (u — знаменатель множителя FPS), чтобы промежуточные кадры
+    на стыке были настоящими, и шаг времени в каждом куске был ровно 1/множитель.
+    """
     progress = progress or (lambda p: None)
     status = status or (lambda s: None)
     log = log or (lambda s: None)
@@ -307,25 +362,42 @@ def run(job: Job, progress=None, status=None, log=None):
     out = Path(job.out_path or default_out(job, info))
     out.parent.mkdir(parents=True, exist_ok=True)
 
-    # место на диске: кадры PNG до и после (грубо — половина сырого RGB на кадр)
+    # множитель кадров q (дробь): x2 → 2; 23.976 → 60 → 5/2 (выйдет 59.94, как и положено)
+    if job.mode == "fps":
+        q = (Fraction(job.target_fps).limit_denominator(1001) / rate).limit_denominator(8)
+        if q <= 1:
+            raise ToolError(f"У видео уже {float(rate):.3f} к/с — это не меньше {job.target_fps:g}",
+                            "Выберите режим 2x или больший FPS.")
+    else:
+        q = Fraction(int(job.mode[1:]))
+    u = q.denominator
+    out_rate = rate if job.slowmo else rate * q
+    pixels = info.width * info.height
+    uhd = pixels > 2560 * 1440
     n_est = int(dur * float(rate)) + 2
-    mult = int(job.mode[1:]) if job.mode != "fps" else max(1.0, job.target_fps / float(rate))
-    need = n_est * (1 + mult) * info.width * info.height * 3 * 0.55
+    M_est = int(n_est * q)
+    per_chunk = 480 if uhd else 1200                        # новых кадров на кусок
+    c = max(u, int(round(per_chunk / float(q) / u)) * u)    # кадров исходника на кусок
+
+    # место: все кадры исходника + до двух кусков результата (PNG ≈ половина сырого RGB)
+    frame_b = pixels * 3 * 0.55
+    need = (n_est + 2 * (c + u) * float(q) + c) * frame_b
     work = out.parent / f".lumon_rife_{uuid.uuid4().hex[:8]}"
     free = shutil.disk_usage(out.parent).free
     if need > free * 0.9:
         raise ToolError(f"Мало места на диске {out.anchor}: нужно ~{need / 1e9:.1f} ГБ, "
                         f"свободно {free / 1e9:.1f} ГБ",
                         "Выберите отрезок короче или папку на другом диске.")
-    fin, fout = work / "in", work / "out"
+    fin = work / "in"
     fin.mkdir(parents=True)
-    fout.mkdir()
+    ff = find_tool("ffmpeg")
+    ext = None
+    pool = ThreadPoolExecutor(max_workers=1)
     try:
-        # ---- 1. кадры + склейки сцен (один проход декодера)
-        status("1/3 Достаю кадры…")
-        ff = find_tool("ffmpeg")
-        vf = "[0:v:0]setpts=PTS-STARTPTS,split=2[a][b];[b]scale=320:-2,select='gt(scene,{t})',showinfo[s]".format(
-            t=job.scene_threshold) if job.scene_detect else "[0:v:0]null[a]"
+        # ---- кадры + склейки сцен: один проход декодера, идёт в фоне
+        vf = ("[0:v:0]setpts=PTS-STARTPTS,split=2[a][b];[b]scale=320:-2,"
+              f"select='gt(scene,{job.scene_threshold})',showinfo[s]") if job.scene_detect \
+            else "[0:v:0]setpts=PTS-STARTPTS[a]"
         cmd = [ff, "-hide_banner", "-nostdin", "-y"]
         if job.start is not None:
             cmd += ["-ss", f"{a:.3f}"]
@@ -334,101 +406,145 @@ def run(job: Job, progress=None, status=None, log=None):
                 "-compression_level", "1", str(fin / "%08d.png")]
         if job.scene_detect:
             cmd += ["-map", "[s]", "-f", "null", "-"]
-        text = _run(cmd, log, lambda: progress(0.12 * min(1.0, _count(fin) / n_est)),
-                    "ffmpeg (кадры)")
-        n = _count(fin)
-        if n < 2:
-            raise ToolError("В отрезке меньше двух кадров", text[-2000:])
-        cuts = set()
-        if job.scene_detect:
-            for m in re.finditer(r"pts_time:\s*([\d.]+)", text):
-                i = int(round(float(m.group(1)) * float(rate)))   # первый кадр новой сцены
-                if 0 < i < n:
-                    cuts.add(i)
-        log(f"Кадров: {n}, склеек: {len(cuts)}")
+        ext = _Bg(cmd, log)
 
-        # ---- 2. RIFE
-        if job.mode == "fps":
-            M = max(n + 1, int(round(n * job.target_fps / float(rate))))
-            out_rate = Fraction(job.target_fps).limit_denominator(1001)
-        else:
-            k = int(job.mode[1:])
-            M = n * k
-            out_rate = rate * k
-        if job.slowmo:
-            out_rate = rate
-        status(f"2/3 RIFE рисует кадры: {n} → {M}…")
-        uhd = info.width * info.height > 2560 * 1440
-        procs = _gpu_threads(info.width * info.height, log)
-        cmd = [str(exe), "-i", str(fin), "-o", str(fout), "-m", str(mdir), "-n", str(M),
-               "-j", f"2:{procs}:4", "-f", "%08d.png"]
-        if uhd:
-            cmd.append("-u")
-        t0 = time.time()
-
-        def watch():
-            c = _count(fout)
-            progress(0.12 + 0.78 * min(1.0, c / M))
-            if c > 5:
-                left = (time.time() - t0) / c * (M - c)
-                status(f"2/3 RIFE: {c}/{M} кадров · осталось ~{int(left // 60)}:{int(left % 60):02d}")
-        _run(cmd, log, watch, "RIFE")
-        made = sorted(os.listdir(fout))
-        if len(made) < M * 0.98:
-            raise ToolError(f"RIFE сделал только {len(made)} кадров из {M}",
-                            "Возможно, видеокарта без Vulkan или не хватило памяти.")
-
-        # ---- 3. склейки: промежуточный кадр между разными сценами → ближайший настоящий
-        if cuts:
-            scale = n / M
-            fixed = 0
-            for i in range(M):
-                fx = i * scale
-                sx = int(fx)
-                frac = fx - sx
-                if frac > 1e-6 and sx + 1 in cuts and sx + 1 < n:
-                    srcf = fin / f"{(sx + (1 if frac >= 0.5 else 0)) + 1:08d}.png"
-                    dst = fout / f"{i + 1:08d}.png"
-                    if srcf.exists():
-                        shutil.copyfile(srcf, dst)
-                        fixed += 1
-            log(f"Кадров на склейках заменено: {fixed}")
-
-        # ---- 4. сборка видео
-        status("3/3 Собираю видео…")
+        procs = _gpu_threads(pixels, log)
         fr = f"{out_rate.numerator}/{out_rate.denominator}"
-        base = [ff, "-hide_banner", "-nostdin", "-y", "-framerate", fr,
-                "-i", str(fout / "%08d.png")]
-        audio = []
-        if info.audio and not job.slowmo:
-            if job.start is not None:
-                base += ["-ss", f"{a:.3f}"]
-            base += ["-t", f"{dur:.3f}", "-i", job.src]
-            audio = ["-map", "1:a:0", "-c:a", "aac", "-b:a", "192k", "-shortest"]
-        tail = ["-map", "0:v", "-pix_fmt", "yuv420p", "-color_range", "tv",
-                "-movflags", "+faststart"] + audio + [str(out)]
         encs = [["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", str(job.quality),
                  "-b:v", "0"],
                 ["-c:v", "libx264", "-preset", "medium", "-crf", str(job.quality - 2)]]
         if info.width > 4096 or info.height > 4096:
             encs[0][1] = "hevc_nvenc"
             encs[1] = ["-c:v", "libx265", "-preset", "medium", "-crf", str(job.quality)]
-        last = None
-        frames = len(made)
-        for enc in encs:
-            try:
-                _run(base + enc + tail, log, None, "ffmpeg (сборка)")
-                last = None
-                break
-            except Cancelled:
-                raise
-            except ToolError as e:
-                last = e
-                log(f"Кодировщик {enc[1]} не сработал, пробую следующий")
-        if last is not None:
+        enc_ok = []                       # выбранный кодировщик (определяется на первом куске)
+
+        def encode(folder, seg):
+            tries = enc_ok or encs
+            last = None
+            for enc in tries:
+                try:
+                    _run([ff, "-hide_banner", "-nostdin", "-y", "-framerate", fr,
+                          "-i", str(folder / "%08d.png")] + enc +
+                         ["-pix_fmt", "yuv420p", "-color_range", "tv", str(seg)],
+                         log, None, "ffmpeg (сборка)")
+                    if not enc_ok:
+                        enc_ok.append(enc)
+                    shutil.rmtree(folder, ignore_errors=True)
+                    return
+                except Cancelled:
+                    raise
+                except ToolError as e:
+                    last = e
+                    log(f"Кодировщик {enc[1]} не сработал, пробую следующий")
             raise last
+
+        def frame(i):                     # i — номер кадра исходника с 0
+            return fin / f"{i + 1:08d}.png"
+
+        segs, pending = [], None
+        s, idx, made, n = 0, 0, 0, None
+        t0 = time.time()
+        while True:
+            # ждём, пока ffmpeg достанет кадры куска (+2 про запас, чтобы последний дописался)
+            want = s + c + u
+            while True:
+                _check()
+                if ext.done():
+                    ext.check("ffmpeg (кадры)")
+                    n = _count(fin)
+                    break
+                if frame(want + 1).exists():
+                    break
+                status(f"Достаю кадры… {_count(fin)}/{n_est}" if made == 0 else
+                       f"RIFE ждёт кадры с диска… ({made}/{M_est})")
+                time.sleep(0.2)
+            if n is not None and n < 2:
+                raise ToolError("В отрезке меньше двух кадров", "\n".join(ext.lines[-20:]))
+            last = n is not None and want >= n
+            count = (n - s) if last else c + u
+            cuts = {int(round(t * float(rate))) for t in ext.cut_times}
+            cin, cout = work / f"c{idx}_in", work / f"c{idx}_out"
+            cin.mkdir()
+            cout.mkdir()
+            for k in range(count):
+                _link(frame(s + k), cin / f"{k + 1:08d}.png")
+            if count < 2:                 # хвост из одного кадра — просто повторить его
+                numframe = keep = max(1, int(round(float(q))))
+                for k in range(keep):
+                    shutil.copyfile(frame(s), cout / f"{k + 1:08d}.png")
+            else:
+                numframe = int(round(count * q)) if last else int(count * q)
+                keep = numframe if last else int(c * q)
+                rcmd = [str(exe), "-i", str(cin), "-o", str(cout), "-m", str(mdir),
+                        "-n", str(numframe), "-j", f"2:{procs}:4", "-f", "%08d.png"]
+                if uhd:
+                    rcmd.append("-u")
+                base_made = made
+
+                def watch():
+                    done_now = base_made + min(keep, _count(cout))
+                    total = max(M_est, done_now + 1)
+                    progress(0.97 * done_now / total)
+                    if done_now > 5:
+                        left = (time.time() - t0) / done_now * (total - done_now)
+                        status(f"RIFE: {done_now}/{total} кадров · осталось "
+                               f"~{int(left // 60)}:{int(left % 60):02d}")
+                _run(rcmd, log, watch, "RIFE")
+                got = _count(cout)
+                if got < numframe * 0.98:
+                    raise ToolError(f"RIFE сделал только {got} кадров из {numframe}",
+                                    "Возможно, видеокарта без Vulkan или не хватило памяти.")
+                for k in range(keep, got):            # хвост — это начало следующего куска
+                    try:
+                        os.remove(cout / f"{k + 1:08d}.png")
+                    except OSError:
+                        pass
+                # склейка сцен: промежуточный кадр между разными сценами → ближайший настоящий
+                step = count / numframe
+                for j in range(keep):
+                    fx = j * step
+                    sx = int(fx)
+                    frac = fx - sx
+                    g = s + sx                        # кадр исходника слева
+                    if frac > 1e-6 and g + 1 in cuts:
+                        src = frame(g + (1 if frac >= 0.5 else 0))
+                        if src.exists():
+                            shutil.copyfile(src, cout / f"{j + 1:08d}.png")
+            shutil.rmtree(cin, ignore_errors=True)
+            made += keep
+            if pending is not None:
+                pending.result()                      # не больше одного куска в очереди
+            seg = work / f"seg{idx:04d}.mkv"
+            segs.append(seg)
+            pending = pool.submit(encode, cout, seg)
+            idx += 1
+            if last:
+                break
+            s += c
+        status("Собираю видео…")
+        pending.result()
+        log(f"Кадров исходника: {n}, новых: {made}, кусков: {idx}, склеек: {len(ext.cut_times)}")
+
+        # ---- склеить куски без перекодирования и добавить звук
+        lst = work / "list.txt"
+        lst.write_text("".join(f"file '{p.as_posix()}'\n" for p in segs), encoding="utf-8")
+        cmd = [ff, "-hide_banner", "-nostdin", "-y", "-f", "concat", "-safe", "0", "-i", str(lst)]
+        audio = []
+        if info.audio and not job.slowmo:
+            if job.start is not None:
+                cmd += ["-ss", f"{a:.3f}"]
+            cmd += ["-t", f"{dur:.3f}", "-i", job.src]
+            audio = ["-map", "1:a:0", "-c:a", "aac", "-b:a", "192k", "-shortest"]
+        cmd += ["-map", "0:v", "-c:v", "copy", "-movflags", "+faststart"] + audio + [str(out)]
+        _run(cmd, log, None, "ffmpeg (склейка)")
         progress(1.0)
-        status(f"✅ Готово: {out.name} ({frames} кадров, {float(out_rate):.3f} к/с)")
+        status(f"✅ Готово: {out.name} ({made} кадров, {float(out_rate):.3f} к/с)")
         return str(out)
+    except BaseException:
+        CANCEL.set()                      # остановить фоновую сборку куска
+        raise
     finally:
+        if ext is not None:
+            ext.kill()
+        pool.shutdown(wait=True)
         shutil.rmtree(work, ignore_errors=True)
