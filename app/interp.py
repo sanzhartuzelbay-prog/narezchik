@@ -264,6 +264,30 @@ def _count(folder):
         return 0
 
 
+def _free_vram_mb():
+    """Свободная память видеокарты NVIDIA, МБ (None — не NVIDIA или nvidia-smi нет)."""
+    try:
+        r = subprocess.run(["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+                           capture_output=True, text=True, timeout=5, creationflags=_NO_WINDOW)
+        return int(r.stdout.split()[0]) if r.returncode == 0 else None
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        return None
+
+
+def _gpu_threads(pixels, log):
+    """
+    Сколько кадров RIFE считает одновременно. Каждый поток на 4K занимает ~4 ГБ видеопамяти;
+    если не влезает, драйвер уводит память в общую (оперативку) и всё замедляется в 10–20 раз
+    (так и было: 4K, два потока, After Effects и др. заняли память → 6 с на кадр).
+    """
+    per_mb = max(600, pixels * 3.8e9 / (3840 * 2160) / 2**20)   # ~3,8 ГБ на поток для 4K
+    free = _free_vram_mb()
+    cap = 1 if pixels > 2560 * 1440 else 2
+    n = cap if free is None else max(1, min(cap, int(free * 0.85 // per_mb)))
+    log(f"Видеопамять свободно: {free} МБ, потоков RIFE: {n}")
+    return n
+
+
 def run(job: Job, progress=None, status=None, log=None):
     """Выполнить задание. Возвращает путь готового файла."""
     progress = progress or (lambda p: None)
@@ -335,8 +359,9 @@ def run(job: Job, progress=None, status=None, log=None):
             out_rate = rate
         status(f"2/3 RIFE рисует кадры: {n} → {M}…")
         uhd = info.width * info.height > 2560 * 1440
+        procs = _gpu_threads(info.width * info.height, log)
         cmd = [str(exe), "-i", str(fin), "-o", str(fout), "-m", str(mdir), "-n", str(M),
-               "-j", "2:2:4", "-f", "%08d.png"]
+               "-j", f"2:{procs}:4", "-f", "%08d.png"]
         if uhd:
             cmd.append("-u")
         t0 = time.time()
