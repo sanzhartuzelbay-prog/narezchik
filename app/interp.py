@@ -129,19 +129,24 @@ def install(models, progress=None, status=None):
             progress(min(1.0, done[0] / total[0]))
 
     z = zipfile.ZipFile(_HttpFile(RIFE_ZIP, lambda n: None))
+    # корень архива — папка, где лежит программа (в архиве она на несколько уровней вглубь)
+    root = next((i.filename[:-len(EXE)] for i in z.infolist()
+                 if i.filename.lower().endswith("/" + EXE) or i.filename.lower() == EXE), None)
+    if root is None:
+        raise ToolError("В архиве RIFE не нашлась программа rife-ncnn-vulkan.exe", RIFE_ZIP)
     want = []
     for info in z.infolist():
-        if info.is_dir():
+        if info.is_dir() or not info.filename.startswith(root):
             continue
-        parts = info.filename.split("/")
-        rel = "/".join(parts[1:])           # без верхней папки архива
-        top = parts[1] if len(parts) > 1 else ""
-        if need_exe and len(parts) == 2 and rel.lower().endswith((".exe", ".dll")):
+        rel = info.filename[len(root):]
+        parts = rel.split("/")
+        if need_exe and len(parts) == 1 and rel.lower().endswith((".exe", ".dll")):
             want.append((info, rel))
-        elif top in models and len(parts) == 3:
+        elif len(parts) == 2 and parts[0] in models:
             want.append((info, rel))
-    if need_exe and not any(r.lower() == EXE for _, r in want):
-        raise ToolError("В архиве RIFE не нашлась программа rife-ncnn-vulkan.exe", RIFE_ZIP)
+    missing = [m for m in models if not any(r.startswith(m + "/") for _, r in want)]
+    if missing:
+        raise ToolError("В архиве RIFE нет модели " + ", ".join(missing), RIFE_ZIP)
     total[0] = max(1, sum(i.compress_size for i, _ in want))
     z.fp.counter = counter
     tmp = TOOLS.parent / f"rife_part_{uuid.uuid4().hex[:6]}"
